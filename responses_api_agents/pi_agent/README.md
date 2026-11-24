@@ -104,20 +104,24 @@ pi_source:
   commit: 71023aec1546d6d677a65669c5665c0927ce0dd0       # a full 40-character SHA, never a branch or tag
 ```
 
-The Gym server host builds the runtime once per commit and sandbox platform, on the first session that needs it: it fetches the commit, runs `npm ci --ignore-scripts` and `npm run build` in Pi's monorepo with Node 22.19.0, packs the CLI package and the workspace packages it depends on, and installs them with their npm dependencies into the layout `install_pi_runtime.sh` produces, with the sandbox platform's Node binary (glibc x86_64 and aarch64, musl x86_64). The build takes about a minute and is cached in `pi_source_cache_dir` (default `.pi_source_runtimes` beside this README); concurrent sessions and workers wait for one build. Each session uploads the runtime (about 65 MB) into its sandbox and unpacks it under `/tmp/nemo-gym-pi-source-<key>`, then checks that it starts and that its `source.json` names the commit. So the sandbox needs no network access for Pi, only to the model server.
+The Gym server host builds the runtime once per commit and sandbox platform, on the first session that needs it: it fetches the commit, runs `npm ci --ignore-scripts` and `npm run build` in Pi's monorepo with Node 22.19.0, packs the CLI package and the workspace packages it depends on, and installs them with their npm dependencies into the layout `install_pi_runtime.sh` produces, with the sandbox platform's Node binary (glibc x86_64 and aarch64, musl x86_64). The build takes about a minute and is cached in `pi_runtime_cache_dir` (default `.pi_source_runtimes` beside this README); concurrent sessions and workers wait for one build. Each session uploads the runtime (about 65 MB) into its sandbox and unpacks it under `/tmp/nemo-gym-pi-source-<key>`, then checks that it starts and that its `source.json` names the commit. So the sandbox needs no network access for Pi, only to the model server.
 
 - The host needs git access to the repository (credentials come from the host's git configuration or the `GIT_CONFIG_*` environment; they are removed from URLs in logs and metadata), and network access to nodejs.org, the npm registry and, for Pi's build, the model catalogs it downloads (models.dev, OpenRouter and others; Gym supplies its own model configuration, so these only fill Pi's built-in catalog).
 - A musl image must already provide `libstdc++`: unlike `install_pi_runtime.sh`, setup cannot install it offline. A runtime that does not start refuses the seed with HTTP 422.
-- To keep the build off the evaluation host (no git, npm or nodejs.org access there), prebuild the runtimes into the cache and set `pi_source_build: false`, so a session reads only the cache (without a lock, so a shared filesystem such as Lustre serves it) and a missing runtime refuses the session with HTTP 422:
+- To keep the build off the evaluation host (no git, npm or nodejs.org access there), prebuild the runtimes into the cache and set `pi_runtime_build: false`, so a session reads only the cache (without a lock, so a shared filesystem such as Lustre serves it) and a missing runtime refuses the session with HTTP 422:
 
   ```bash
   python -m responses_api_agents.pi_agent.source_runtime --repository <url> --commit <sha> \
-    --target linux-x64 --target linux-x64-musl --cache-dir <pi_source_cache_dir> [--validate-only]
+    --target linux-x64 --target linux-x64-musl --cache-dir <pi_runtime_cache_dir> [--validate-only]
   ```
 
   It builds every target from one checkout and prints one line per target: the platform, its entry under the cache directory and `ok` or `missing`. `--validate-only` only checks and exits 1 when one is missing. An entry is keyed by the build layout, Node version, repository, commit and platform; its `manifest.json`, written last, records the archive's SHA-256, which a read checks.
 - Response metadata records `pi_source_repository` and `pi_source_commit` instead of `pi_version`.
-- `pi_source` excludes `pi_version` and `sandbox_runtime_dir`, and applies to sandbox sessions only; the local CLI path refuses it.
+- `pi_source` excludes `pi_version`, `pi_release_upload` and `sandbox_runtime_dir`, and applies to sandbox sessions only; the local CLI path refuses it.
+
+### A release uploaded from the host
+
+`pi_release_upload: true` runs the release `pi_version` the same way: the host installs `@earendil-works/pi-coding-agent@<pi_version>` with its dependencies and the platform's Node into the same cache (`--release <pi_version>` prebuilds it), and each session uploads it, so a sandbox without network access (a restricted benchmark) runs a release too. The runtime's `source.json` names the package and version, which setup checks, and the response metadata records `pi_version` as for an install in the sandbox. It excludes `pi_source` and `sandbox_runtime_dir`; the local CLI path installs the release as usual.
 - The adapter's argv, extensions and event parsing were written against Pi 0.80.x. A build of Pi 1.3.0 runs a sandbox session end to end, with tool calls, but a fork that changes Pi's CLI flags, JSON event stream or extension API can break the adapter.
 
 The Node runtime, Pi package, and private `PI_CODING_AGENT_DIR` are outside the task repository.
@@ -254,8 +258,9 @@ detail, not a separate endpoint or a setup step users must run.
 - `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one
   (default none)
 - `pi_source`: `{repository, commit}` of a Pi monorepo to build on the host and upload instead of installing `pi_version` (default none; requires `pi_version: null`)
-- `pi_source_cache_dir`: host directory for runtimes built from `pi_source` (default `.pi_source_runtimes` here)
-- `pi_source_build`: build a `pi_source` runtime the cache lacks on the first session that needs it (default true); false reads only prebuilt runtimes
+- `pi_release_upload`: install the release `pi_version` on the host and upload it instead of installing it in the sandbox (default false)
+- `pi_runtime_cache_dir`: host directory for runtimes built from `pi_source` or for `pi_release_upload` (default `.pi_source_runtimes` here)
+- `pi_runtime_build`: build such a runtime the cache lacks on the first session that needs it (default true); false reads only prebuilt runtimes
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
   shorter tool-requested deadlines are preserved
 - `sandbox_mcp_timeout_seconds`: maximum time of each call to a granted MCP tool (default 300)

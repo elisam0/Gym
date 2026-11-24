@@ -655,16 +655,27 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "only; the response metadata records the repository and commit."
         ),
     )
-    pi_source_cache_dir: Optional[str] = Field(
-        default=None,
-        description=f"Where the host keeps runtimes built for `pi_source` (default `{DEFAULT_CACHE_DIR.name}` here).",
+    pi_release_upload: bool = Field(
+        default=False,
+        description=(
+            "Install the release `pi_version` on the Gym server host and upload it into each sandbox, as `pi_source` "
+            "is, instead of installing it from npm in the sandbox: the sandbox then needs no network access for Pi."
+        ),
     )
-    pi_source_build: bool = Field(
+    pi_runtime_cache_dir: Optional[str] = Field(
+        default=None,
+        description=(
+            "Where the host keeps runtimes built for `pi_source` or `pi_release_upload` "
+            f"(default `{DEFAULT_CACHE_DIR.name}` here)."
+        ),
+    )
+    pi_runtime_build: bool = Field(
         default=True,
         description=(
-            "Build a `pi_source` runtime the cache lacks on the first session that needs it. False reads only "
-            "runtimes prebuilt into `pi_source_cache_dir` (`python -m responses_api_agents.pi_agent.source_runtime`), "
-            "and a missing one refuses the session with HTTP 422."
+            "Build a `pi_source` or `pi_release_upload` runtime the cache lacks on the first session that needs it. "
+            "False reads only runtimes prebuilt into `pi_runtime_cache_dir` "
+            "(`python -m responses_api_agents.pi_agent.source_runtime`), and a missing one refuses the session with "
+            "HTTP 422."
         ),
     )
     mcp_servers: dict[str, PiMCPServerConfig] = Field(default_factory=dict)
@@ -698,8 +709,14 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         # A run must report the Pi it ran: a commit and a release version cannot both describe it.
         if self.pi_source is not None and self.pi_version is not None:
             raise ValueError("pi_source builds Pi from a commit; set pi_version to null")
-        if self.pi_source is not None and self.sandbox_runtime_dir is not None:
-            raise ValueError("pi_source and sandbox_runtime_dir both supply the Pi runtime; set only one")
+        sources = {
+            "pi_source": self.pi_source is not None,
+            "pi_release_upload": self.pi_release_upload,
+            "sandbox_runtime_dir": self.sandbox_runtime_dir is not None,
+        }
+        if sum(sources.values()) > 1:
+            chosen = " and ".join(name for name, chosen in sources.items() if chosen)
+            raise ValueError(f"{chosen} each supply the Pi runtime; set only one")
         return self
 
     @property

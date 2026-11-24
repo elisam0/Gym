@@ -11,7 +11,10 @@ A provider puts a runtime in the sandbox and says which Pi it is:
 
     NpmRelease          `pi_version`, installed from npm in the sandbox by install_pi_runtime.sh
     PrebuiltDirectory   `sandbox_runtime_dir`, already in the sandbox; checked to run `pi_version`
+    UploadedRelease     `pi_version` with `pi_release_upload`, built on the host (or prebuilt) and uploaded
     SourceBuild         `pi_source`, a repository at a commit, built on the host (or prebuilt) and uploaded
+The last two are HostBuilt: their runtime comes from the host's cache (source_runtime.py), so the sandbox needs no
+network access for Pi.
 """
 
 import asyncio
@@ -34,10 +37,13 @@ from responses_api_agents.pi_agent.source_runtime import (
     TARGET_PROBE,
     TARGETS,
     MissingSourceRuntime,
+    PiPackage,
     PiSource,
+    RuntimeSpec,
     SourceRuntime,
     build_source_runtime,
     redact,
+    runtime_key,
 )
 
 
@@ -73,11 +79,10 @@ class PiRuntimeProvider(ABC):
     def local_pi_version(self) -> Optional[str]: ...
 
 
-class PiRelease(PiRuntimeProvider, ABC):
-    """A released Pi, named by its npm version."""
+class ReleaseIdentity:
+    """A released Pi, named by its npm version `self.version`, wherever its runtime comes from."""
 
-    def __init__(self, version: Optional[str]):
-        self.version = version
+    version: Optional[str]
 
     def check_session_config(self) -> None:
         if not self.version or not re.fullmatch(r"\d+\.\d+\.\d+", self.version):
@@ -89,6 +94,13 @@ class PiRelease(PiRuntimeProvider, ABC):
     def local_pi_version(self) -> Optional[str]:
         # None installs the latest release on the local path.
         return self.version
+
+
+class PiRelease(ReleaseIdentity, PiRuntimeProvider, ABC):
+    """A released Pi whose runtime the sandbox gets by itself."""
+
+    def __init__(self, version: Optional[str]):
+        self.version = version
 
 
 class NpmRelease(PiRelease):
@@ -147,35 +159,32 @@ class PrebuiltDirectory(PiRelease):
         return runtime
 
 
-class SourceBuild(PiRuntimeProvider):
-    """Pi built from a repository at a commit on the host, or prebuilt into its cache, and uploaded into the sandbox.
+class HostBuilt(PiRuntimeProvider, ABC):
+    """A runtime built on the host, or prebuilt into its cache (`pi_runtime_cache_dir`), and uploaded into the sandbox.
 
-    `builds` holds the build of each sandbox platform for the agent's sessions, so they share one.
+    `builds` holds the agent's builds, by runtime, so that its sessions share one.
     """
 
-    def __init__(self, source: PiSource, cache_dir: Path, *, build: bool, builds: dict[str, asyncio.Task]):
-        self.source = source
+    def __init__(self, cache_dir: Path, *, build: bool, builds: dict[str, asyncio.Task]):
         self.cache_dir = cache_dir
         self.build = build
         self.builds = builds
 
-    def metadata(self) -> dict[str, str]:
-        # A build from source is named by its commit, never by the version in its package.json.
-        return {"pi_source_repository": redact(self.source.repository), "pi_source_commit": self.source.commit}
-
-    def local_pi_version(self) -> Optional[str]:
-        # The host would otherwise install and run the npm release, under a commit it did not run.
-        raise HTTPException(422, "pi_source runs Pi in sandbox sessions only, not on the Gym server host")
+    @abstractmethod
+    def spec(self) -> RuntimeSpec:
+        """What the runtime is built from."""
 
     async def runtime_for(self, target: str) -> SourceRuntime:
         """The runtime for `target`: built once, then shared by every session."""
-        task = self.builds.get(target)
+        spec = self.spec()
+        key = runtime_key(spec, target)
+        task = self.builds.get(key)
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             # A failed build (say, an unreachable repository) is attempted again by the next session.
             task = asyncio.create_task(
-                asyncio.to_thread(build_source_runtime, self.source, target, self.cache_dir, build=self.build)
+                asyncio.to_thread(build_source_runtime, spec, target, self.cache_dir, build=self.build)
             )
-            self.builds[target] = task
+            self.builds[key] = task
         # Cancelling one session's seed must not cancel the build the others wait for.
         return await asyncio.shield(task)
 
@@ -228,7 +237,7 @@ class SourceBuild(PiRuntimeProvider):
             raise RuntimeError(f"Pi runtime could not be unpacked (exit {unpacked.return_code}): {_details(unpacked)}")
 
     async def _check(self, setup: RuntimeSetup, built: SourceRuntime, runtime: str, target: str) -> None:
-        """Refuse a runtime that does not start, or does not record the commit it was built from."""
+        """Refuse a runtime that does not start, or does not record what it was built from."""
         record = f"{runtime}/{SOURCE_RECORD}"
         checked = await self._run(
             setup,
@@ -239,24 +248,57 @@ class SourceBuild(PiRuntimeProvider):
         )
         reported, _, recorded = (checked.stdout or "").strip().partition("\n")
         try:
-            commit = json.loads(recorded).get("commit")
+            record = json.loads(recorded)
         except ValueError:
-            commit = None
-        if checked.return_code != 0 or reported.strip() != built.package_version or commit != built.commit:
+            record = {}
+        identified = isinstance(record, dict) and all(record.get(k) == v for k, v in built.identity.items())
+        if checked.return_code != 0 or reported.strip() != built.package_version or not identified:
             # Node that cannot start in this image (say, an Alpine without the C++ library it needs) fails every time.
             # The runtime carries no C++ library: unlike install_pi_runtime.sh it cannot install one offline.
             hint = " (a musl image must provide libstdc++ for Pi's Node)" if target.endswith("-musl") else ""
             raise AgentSeedRejectedError(
-                f"Pi runtime in {runtime} does not run Pi built from {redact(built.repository)} at {built.commit}"
+                f"Pi runtime in {runtime} does not run Pi built from {built.description}"
                 f"{hint} (exit {checked.return_code}): {_details(checked)}"
             )
 
 
+class SourceBuild(HostBuilt):
+    """`pi_source`: a repository at a commit."""
+
+    def __init__(self, source: PiSource, cache_dir: Path, *, build: bool, builds: dict[str, asyncio.Task]):
+        super().__init__(cache_dir, build=build, builds=builds)
+        self.source = source
+
+    def spec(self) -> RuntimeSpec:
+        return self.source
+
+    def metadata(self) -> dict[str, str]:
+        # A build from source is named by its commit, never by the version in its package.json.
+        return {"pi_source_repository": redact(self.source.repository), "pi_source_commit": self.source.commit}
+
+    def local_pi_version(self) -> Optional[str]:
+        # The host would otherwise install and run the npm release, under a commit it did not run.
+        raise HTTPException(422, "pi_source runs Pi in sandbox sessions only, not on the Gym server host")
+
+
+class UploadedRelease(ReleaseIdentity, HostBuilt):
+    """`pi_version` with `pi_release_upload`: an npm release, installed on the host rather than in the sandbox."""
+
+    def __init__(self, version: Optional[str], cache_dir: Path, *, build: bool, builds: dict[str, asyncio.Task]):
+        super().__init__(cache_dir, build=build, builds=builds)
+        self.version = version
+
+    def spec(self) -> RuntimeSpec:
+        return PiPackage(version=self.version)
+
+
 def select_runtime_provider(config: Any, builds: dict[str, asyncio.Task]) -> PiRuntimeProvider:
-    """The provider of the configured source; PiAgentConfig allows only one of pi_source and sandbox_runtime_dir."""
+    """The provider of the configured source; PiAgentConfig allows only one of them."""
+    cache = Path(config.pi_runtime_cache_dir) if config.pi_runtime_cache_dir else DEFAULT_CACHE_DIR
     if config.pi_source is not None:
-        cache = Path(config.pi_source_cache_dir) if config.pi_source_cache_dir else DEFAULT_CACHE_DIR
-        return SourceBuild(config.pi_source, cache, build=config.pi_source_build, builds=builds)
+        return SourceBuild(config.pi_source, cache, build=config.pi_runtime_build, builds=builds)
+    if config.pi_release_upload:
+        return UploadedRelease(config.pi_version, cache, build=config.pi_runtime_build, builds=builds)
     if config.sandbox_runtime_dir:
         return PrebuiltDirectory(config.pi_version, config.sandbox_runtime_dir)
     return NpmRelease(config.pi_version)
