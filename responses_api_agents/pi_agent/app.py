@@ -79,20 +79,10 @@ from nemo_gym.trajectory import (
     ObservationGap,
     ToolCallObservation,
 )
+from responses_api_agents.pi_agent.runtime_providers import PiRuntimeProvider, RuntimeSetup, select_runtime_provider
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
 from responses_api_agents.pi_agent.setup_pi import ensure_pi
-from responses_api_agents.pi_agent.source_runtime import (
-    CLI,
-    DEFAULT_CACHE_DIR,
-    SOURCE_RECORD,
-    TARGET_PROBE,
-    TARGETS,
-    MissingSourceRuntime,
-    PiSource,
-    SourceRuntime,
-    build_source_runtime,
-    redact,
-)
+from responses_api_agents.pi_agent.source_runtime import DEFAULT_CACHE_DIR, PiSource
 
 
 LOG = logging.getLogger(__name__)
@@ -752,7 +742,11 @@ class PiAgent(SimpleResponsesAPIAgent):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
     # pi_source builds by sandbox platform, shared by the sessions of this worker; a lock file shares them across workers.
-    _source_builds: dict[str, asyncio.Task[SourceRuntime]] = PrivateAttr(default_factory=dict)
+    _source_builds: dict[str, asyncio.Task] = PrivateAttr(default_factory=dict)
+
+    def _runtime_provider(self) -> PiRuntimeProvider:
+        """Where Pi's runtime comes from, as configured: an npm release, a prebuilt directory, or a source build."""
+        return select_runtime_provider(self.config, self._source_builds)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PiSandboxSession:
         # Match Hermes: session initialization owns the sandbox runtime setup,
@@ -789,10 +783,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "Pi cannot use these required MCP grants: " + "; ".join(refused))
         if self.config.model_server is None:
             raise HTTPException(422, "Pi requires a sandbox-reachable Gym model_server")
-        if self.config.pi_source is None and (
-            not self.config.pi_version or not re.fullmatch(r"\d+\.\d+\.\d+", self.config.pi_version)
-        ):
-            raise HTTPException(422, "Pi requires an exact pi_version, for example 0.80.2, or a pi_source")
+        runtime_provider = self._runtime_provider()
+        runtime_provider.check_session_config()
         if self.config.command != "pi" or self.config.extra_args or self.config.env:
             raise HTTPException(422, "Pi does not support command, extra_args, or env overrides")
 
@@ -806,18 +798,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 await provider.aclose()
                 raise
         directory = f"/tmp/nemo-gym-pi-sessions/{uuid4().hex}"
-        # A runtime built from pi_source gets its directory once the sandbox's platform is known.
-        runtime = (
-            ""
-            if self.config.pi_source is not None
-            else self.config.sandbox_runtime_dir or f"/tmp/nemo-gym-pi-node-22.19.0-{self.config.pi_version}"
-        )
         state = PiSandboxSession(
             request=body,
             session=SandboxSession(
                 sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=owns_sandbox, harness="Pi"
             ),
-            runtime=runtime,
+            # The provider names the runtime's directory once it is ready in the sandbox.
+            runtime="",
         )
         try:
             if owns_sandbox:
@@ -837,48 +824,10 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Pi session (exit {prepared.return_code}, "
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
-            if self.config.pi_source is not None:
-                state.runtime = await self._install_source_runtime(sandbox, directory, workdir)
-            elif self.config.sandbox_runtime_dir:
-                checked = await sandbox.exec(
-                    f"{shlex.quote(runtime + '/node/bin/node')} "
-                    f"{shlex.quote(runtime + '/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js')} --version",
-                    cwd=workdir,
-                    timeout_s=self.config.sandbox_install_timeout_seconds,
-                )
-                reported = (checked.stdout or "").strip()
-                details = "\n".join(part for part in (checked.stderr, checked.stdout) if part)
-                if checked.error_type:
-                    # A transport failure or timeout may pass on another attempt.
-                    raise RuntimeError(
-                        f"Pi could not check the runtime in {runtime} (error_type={checked.error_type}): "
-                        f"{details[-16000:]}"
-                    )
-                if checked.return_code != 0 or reported != self.config.pi_version:
-                    # A missing runtime or another version fails the same way every time: refuse the seed.
-                    raise AgentSeedRejectedError(
-                        f"Pi runtime in {runtime} does not run pi_version {self.config.pi_version} "
-                        f"(exit {checked.return_code}): {details[-16000:]}"
-                    )
-            else:
-                # Install only the agent runtime in the existing task sandbox.
-                # Resources has already prepared the task repository and its dependencies.
-                installer = "install_pi_runtime.sh"
-                await sandbox.upload(Path(__file__).with_name(installer), f"{directory}/{installer}")
-                installed = await sandbox.exec(
-                    f"bash {shlex.quote(directory + '/' + installer)} {shlex.quote(runtime)} "
-                    f"{shlex.quote(self.config.pi_version)}",
-                    cwd=workdir,
-                    timeout_s=self.config.sandbox_install_timeout_seconds,
-                )
-                if installed.return_code != 0 or installed.error_type:
-                    # Background execution puts the installer log in stdout and may
-                    # leave only a generic "exit status 1" in stderr. Preserve both.
-                    details = "\n".join(part for part in (installed.stderr, installed.stdout) if part)
-                    raise RuntimeError(
-                        f"Pi sandbox installation failed (exit {installed.return_code}, "
-                        f"error_type={installed.error_type}): {details[-16000:]}"
-                    )
+            state.runtime = await runtime_provider.prepare(
+                RuntimeSetup(sandbox, directory, workdir, self.config.sandbox_install_timeout_seconds)
+            )
+            state.runtime_metadata = runtime_provider.metadata()
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         except BaseException as error:
             try:
@@ -888,85 +837,6 @@ class PiAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
-
-    async def _source_runtime(self, target: str) -> SourceRuntime:
-        """The runtime built from `pi_source` for `target`: built once, then shared by every session."""
-        build = self._source_builds.get(target)
-        if build is None or (build.done() and (build.cancelled() or build.exception() is not None)):
-            # A failed build (say, an unreachable repository) is attempted again by the next session.
-            cache = Path(self.config.pi_source_cache_dir) if self.config.pi_source_cache_dir else DEFAULT_CACHE_DIR
-            build = asyncio.create_task(
-                asyncio.to_thread(
-                    build_source_runtime, self.config.pi_source, target, cache, build=self.config.pi_source_build
-                )
-            )
-            self._source_builds[target] = build
-        # Cancelling one session's seed must not cancel the build the others wait for.
-        return await asyncio.shield(build)
-
-    async def _install_source_runtime(self, sandbox: AsyncSandbox, directory: str, workdir: str) -> str:
-        """Upload the runtime built from `pi_source` into the sandbox, check it, and return its directory."""
-        timeout = self.config.sandbox_install_timeout_seconds
-
-        async def run(command: str, what: str, **kwargs: Any) -> Any:
-            result = await sandbox.exec(f"bash -c {shlex.quote(command)}", timeout_s=timeout, **kwargs)
-            if result.error_type:
-                # A transport failure or timeout may pass on another attempt.
-                details = "\n".join(part for part in (result.stderr, result.stdout) if part)
-                raise RuntimeError(f"Pi could not {what} (error_type={result.error_type}): {details[-16000:]}")
-            return result
-
-        probe = await run(TARGET_PROBE, "identify the sandbox platform", cwd=workdir)
-        target = (probe.stdout or "").strip()
-        if probe.return_code != 0 or target not in TARGETS:
-            raise AgentSeedRejectedError(
-                f"Pi cannot run a pi_source build in this sandbox: {(probe.stderr or probe.stdout or '').strip()}"
-            )
-        try:
-            built = await self._source_runtime(target)
-        except MissingSourceRuntime as error:
-            # Without a build here, every session would fail the same way until the cache holds it.
-            raise AgentSeedRejectedError(str(error)) from error
-        runtime = f"/tmp/nemo-gym-pi-source-{built.key}"
-        record = f"{runtime}/{SOURCE_RECORD}"
-        present = await run(f"test -f {shlex.quote(record)}", "look for the Pi runtime", cwd="/")
-        if present.return_code != 0:
-            archive, partial = f"{directory}/pi-runtime.tar.gz", f"{runtime}.partial"
-            await sandbox.upload(built.archive, archive)
-            # Unpacked beside its final place, then moved there, so an interrupted unpack is never taken for one.
-            unpacked = await run(
-                f"set -e; rm -rf {shlex.quote(partial)}; mkdir -p {shlex.quote(partial)}; "
-                f"tar -xzf {shlex.quote(archive)} -C {shlex.quote(partial)}; rm -f {shlex.quote(archive)}; "
-                f"rm -rf {shlex.quote(runtime)}; mv {shlex.quote(partial)} {shlex.quote(runtime)}",
-                "unpack the Pi runtime",
-                cwd="/",
-            )
-            if unpacked.return_code != 0:
-                details = "\n".join(part for part in (unpacked.stderr, unpacked.stdout) if part)
-                raise RuntimeError(
-                    f"Pi runtime could not be unpacked (exit {unpacked.return_code}): {details[-16000:]}"
-                )
-        checked = await run(
-            f"{shlex.quote(runtime + '/node/bin/node')} {shlex.quote(runtime + '/' + CLI)} --version "
-            f"&& cat {shlex.quote(record)}",
-            "check the Pi runtime",
-            cwd=workdir,
-        )
-        reported, _, recorded = (checked.stdout or "").strip().partition("\n")
-        try:
-            commit = json.loads(recorded).get("commit")
-        except ValueError:
-            commit = None
-        if checked.return_code != 0 or reported.strip() != built.package_version or commit != built.commit:
-            # Node that cannot start in this image (say, an Alpine without the C++ library it needs) fails every time.
-            details = "\n".join(part for part in (checked.stderr, checked.stdout) if part)
-            # The runtime carries no C++ library: unlike install_pi_runtime.sh it cannot install one offline.
-            hint = " (a musl image must provide libstdc++ for Pi's Node)" if target.endswith("-musl") else ""
-            raise AgentSeedRejectedError(
-                f"Pi runtime in {runtime} does not run Pi built from {redact(built.repository)} at {built.commit}"
-                f"{hint} (exit {checked.return_code}): {details[-16000:]}"
-            )
-        return runtime
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
@@ -1307,15 +1177,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             metadata={
                 "harness_execution": "sandbox",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
-                # A build from source is named by its commit, never by the version in its package.json.
-                **(
-                    {
-                        "pi_source_repository": redact(self.config.pi_source.repository),
-                        "pi_source_commit": self.config.pi_source.commit,
-                    }
-                    if self.config.pi_source is not None
-                    else {"pi_version": self.config.pi_version}
-                ),
+                # Which Pi ran, as its runtime's provider names it: a release version, or a repository and commit.
+                **state.runtime_metadata,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
                 **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
@@ -1433,13 +1296,12 @@ class PiAgent(SimpleResponsesAPIAgent):
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str, list[tuple[float, dict[str, Any]]]]:
         timeout = self.config.timeout if timeout is None else timeout
-        if self.config.pi_source is not None:
-            # The host would otherwise install and run the npm release, under a commit it did not run.
-            raise HTTPException(422, "pi_source runs Pi in sandbox sessions only, not on the Gym server host")
+        # The release the host installs; a source build refuses the local path.
+        pi_version = self._runtime_provider().local_pi_version()
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need Pi, Node, or npm.
         if self._local_setup_task is None:
-            self._local_setup_task = asyncio.create_task(asyncio.to_thread(ensure_pi, self.config.pi_version))
+            self._local_setup_task = asyncio.create_task(asyncio.to_thread(ensure_pi, pi_version))
         setup_task = self._local_setup_task
         try:
             # Share one installation across concurrent local calls. Cancelling

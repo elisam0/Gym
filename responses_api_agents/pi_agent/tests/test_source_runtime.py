@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from nemo_gym.agents import AgentSeedRejectedError
-from responses_api_agents.pi_agent import source_runtime
+from responses_api_agents.pi_agent import runtime_providers, source_runtime
 from responses_api_agents.pi_agent.app import PiAgentConfig
 from responses_api_agents.pi_agent.source_runtime import (
     ARCHIVE,
@@ -402,11 +402,68 @@ def test_node_download_must_match_its_published_checksum(tmp_path):
     assert not (tmp_path / f"node-v{source_runtime.NODE_VERSION}-{TARGET}").exists()
 
 
+# Runtime providers: one per source, chosen from the configuration.
+
+
+@pytest.mark.parametrize(
+    ("overrides", "provider", "metadata", "local"),
+    [
+        (
+            {"pi_source": None, "pi_version": "0.80.2"},
+            runtime_providers.NpmRelease,
+            {"pi_version": "0.80.2"},
+            "0.80.2",
+        ),
+        (
+            {"pi_source": None, "pi_version": "0.80.2", "sandbox_runtime_dir": "/opt/pi"},
+            runtime_providers.PrebuiltDirectory,
+            {"pi_version": "0.80.2"},
+            "0.80.2",
+        ),
+        ({}, runtime_providers.SourceBuild, {"pi_source_repository": REPOSITORY, "pi_source_commit": COMMIT}, None),
+    ],
+    ids=["npm-release", "prebuilt-directory", "source-build"],
+)
+def test_each_source_has_its_provider(overrides, provider, metadata, local):
+    selected = runtime_providers.select_runtime_provider(config(**overrides), builds={})
+    assert type(selected) is provider
+    assert selected.metadata() == metadata
+    if local is None:
+        with pytest.raises(HTTPException) as refused:
+            selected.local_pi_version()
+        assert refused.value.status_code == 422
+    else:
+        assert selected.local_pi_version() == local
+
+
+@pytest.mark.parametrize("version", [None, "latest", "0.80", "v0.80.2"])
+def test_a_release_needs_an_exact_version_for_a_sandbox_session(version):
+    for selected in (runtime_providers.NpmRelease(version), runtime_providers.PrebuiltDirectory(version, "/opt/pi")):
+        with pytest.raises(HTTPException) as refused:
+            selected.check_session_config()
+        assert refused.value.status_code == 422
+    # The local CLI path installs the latest release for no version, as before.
+    assert runtime_providers.NpmRelease(None).local_pi_version() is None
+
+
+def test_a_source_build_needs_no_version_and_reads_its_cache_setting(tmp_path):
+    selected = runtime_providers.select_runtime_provider(
+        config(pi_source_cache_dir=str(tmp_path), pi_source_build=False), builds={}
+    )
+    selected.check_session_config()
+    assert (selected.cache_dir, selected.build) == (tmp_path, False)
+    assert runtime_providers.select_runtime_provider(config(), builds={}).cache_dir == source_runtime.DEFAULT_CACHE_DIR
+
+
 # Without pi_source: every path behaves as before pi_source existed.
 
 
 def no_source_build(agent):
-    return patch.object(agent, "_source_runtime", side_effect=AssertionError("no pi_source build without pi_source"))
+    return patch.object(
+        runtime_providers.SourceBuild,
+        "runtime_for",
+        side_effect=AssertionError("no pi_source build without pi_source"),
+    )
 
 
 def test_release_install_without_pi_source_is_unchanged(setup):
@@ -497,7 +554,7 @@ def source_sandbox(agent, sandbox, built, *, target=TARGET, present=False, repor
         assert target_name == target
         return built
 
-    return runtime, patch.object(agent, "_source_runtime", side_effect=build)
+    return runtime, patch.object(runtime_providers.SourceBuild, "runtime_for", side_effect=build)
 
 
 def test_session_runs_pi_built_from_the_commit_and_reports_it(setup, built):
@@ -566,20 +623,21 @@ async def test_sessions_share_one_build_and_retry_a_failed_one(setup, tmp_path):
     release = threading.Event()
     calls = []
 
-    def build(source, target, cache_dir, *, build):
+    def build_runtime(source, target, cache_dir, *, build):
         calls.append((source, target, cache_dir, build))
         release.wait(5)
         if len(calls) == 1:
             raise RuntimeError("repository unreachable")
         return "built"
 
-    with patch("responses_api_agents.pi_agent.app.build_source_runtime", side_effect=build):
-        first = [asyncio.create_task(agent._source_runtime(TARGET)) for _ in range(3)]
+    with patch.object(runtime_providers, "build_source_runtime", side_effect=build_runtime):
+        # Each session asks the agent for its provider; they share the agent's builds.
+        first = [asyncio.create_task(agent._runtime_provider().runtime_for(TARGET)) for _ in range(3)]
         await asyncio.sleep(0.05)
         release.set()
         results = await asyncio.gather(*first, return_exceptions=True)
         assert [str(result) for result in results] == ["repository unreachable"] * 3
-        assert await agent._source_runtime(TARGET) == "built"
+        assert await agent._runtime_provider().runtime_for(TARGET) == "built"
     assert calls == [(SOURCE, TARGET, tmp_path, True)] * 2
 
 

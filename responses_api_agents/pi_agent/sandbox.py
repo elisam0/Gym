@@ -5,7 +5,7 @@
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -51,6 +51,8 @@ class PiSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    # What responses record of the Pi this session runs (its runtime provider's metadata()).
+    runtime_metadata: dict[str, str] = field(default_factory=dict)
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage adapter input using the shared text-transfer utility."""
