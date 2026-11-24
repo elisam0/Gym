@@ -87,6 +87,7 @@ from responses_api_agents.pi_agent.source_runtime import (
     SOURCE_RECORD,
     TARGET_PROBE,
     TARGETS,
+    MissingSourceRuntime,
     PiSource,
     SourceRuntime,
     build_source_runtime,
@@ -668,6 +669,14 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         default=None,
         description=f"Where the host keeps runtimes built for `pi_source` (default `{DEFAULT_CACHE_DIR.name}` here).",
     )
+    pi_source_build: bool = Field(
+        default=True,
+        description=(
+            "Build a `pi_source` runtime the cache lacks on the first session that needs it. False reads only "
+            "runtimes prebuilt into `pi_source_cache_dir` (`python -m responses_api_agents.pi_agent.source_runtime`), "
+            "and a missing one refuses the session with HTTP 422."
+        ),
+    )
     mcp_servers: dict[str, PiMCPServerConfig] = Field(default_factory=dict)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
@@ -886,7 +895,11 @@ class PiAgent(SimpleResponsesAPIAgent):
         if build is None or (build.done() and (build.cancelled() or build.exception() is not None)):
             # A failed build (say, an unreachable repository) is attempted again by the next session.
             cache = Path(self.config.pi_source_cache_dir) if self.config.pi_source_cache_dir else DEFAULT_CACHE_DIR
-            build = asyncio.create_task(asyncio.to_thread(build_source_runtime, self.config.pi_source, target, cache))
+            build = asyncio.create_task(
+                asyncio.to_thread(
+                    build_source_runtime, self.config.pi_source, target, cache, build=self.config.pi_source_build
+                )
+            )
             self._source_builds[target] = build
         # Cancelling one session's seed must not cancel the build the others wait for.
         return await asyncio.shield(build)
@@ -909,7 +922,11 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 f"Pi cannot run a pi_source build in this sandbox: {(probe.stderr or probe.stdout or '').strip()}"
             )
-        built = await self._source_runtime(target)
+        try:
+            built = await self._source_runtime(target)
+        except MissingSourceRuntime as error:
+            # Without a build here, every session would fail the same way until the cache holds it.
+            raise AgentSeedRejectedError(str(error)) from error
         runtime = f"/tmp/nemo-gym-pi-source-{built.key}"
         record = f"{runtime}/{SOURCE_RECORD}"
         present = await run(f"test -f {shlex.quote(record)}", "look for the Pi runtime", cwd="/")

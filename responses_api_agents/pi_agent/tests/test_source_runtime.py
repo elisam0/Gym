@@ -249,15 +249,16 @@ def test_unknown_commit_fails_the_checkout(tmp_path, repository):
 def fake_build(calls: list):
     """Stand in for the npm build: lay out a runtime as the real one does."""
 
-    def build(source, target, cache_dir, work):
-        calls.append((source.commit, target))
-        runtime = work / "runtime"
-        (runtime / "node" / "bin").mkdir(parents=True)
-        (runtime / "node" / "bin" / "node").write_text("node")
-        (runtime / CLI).parent.mkdir(parents=True)
-        (runtime / CLI).write_text("cli")
-        (runtime / SOURCE_RECORD).write_text(json.dumps({"commit": source.commit}))
-        return "1.3.0"
+    def build(source, targets, cache_dir, work):
+        calls.append((source.commit, list(targets)))
+        for target in targets:
+            runtime = work / f"runtime-{target}"
+            (runtime / "node" / "bin").mkdir(parents=True)
+            (runtime / "node" / "bin" / "node").write_text(f"node for {target}")
+            (runtime / CLI).parent.mkdir(parents=True)
+            (runtime / CLI).write_text("cli")
+            (runtime / SOURCE_RECORD).write_text(json.dumps({"commit": source.commit, "target": target}))
+        return dict.fromkeys(targets, "1.3.0")
 
     return build
 
@@ -268,7 +269,7 @@ def test_build_is_archived_with_its_source_record_and_reused(tmp_path):
         built = build_source_runtime(SOURCE, TARGET, tmp_path)
         again = build_source_runtime(SOURCE, TARGET, tmp_path)
         build_source_runtime(SOURCE, "linux-x64-musl", tmp_path)
-    assert calls == [(COMMIT, TARGET), (COMMIT, "linux-x64-musl")]
+    assert calls == [(COMMIT, [TARGET]), (COMMIT, ["linux-x64-musl"])]
     assert again == built
     assert (built.commit, built.target, built.package_version) == (COMMIT, TARGET, "1.3.0")
     with tarfile.open(built.archive) as archive:
@@ -299,6 +300,93 @@ def test_unknown_target_is_refused_before_building(tmp_path):
     with patch.object(source_runtime, "_build", side_effect=AssertionError("must not build")):
         with pytest.raises(ValueError, match="linux-x64-musl"):
             build_source_runtime(SOURCE, "linux-arm64-musl", tmp_path)
+
+
+def test_one_checkout_and_build_serves_every_target(tmp_path):
+    calls = []
+    with patch.object(source_runtime, "_build", side_effect=fake_build(calls)):
+        built = source_runtime.build_source_runtimes(SOURCE, [TARGET, "linux-x64-musl"], tmp_path)
+        # A target already built is not built again with a new one.
+        source_runtime.build_source_runtimes(SOURCE, [TARGET, "linux-x64-musl", "linux-arm64"], tmp_path)
+    assert calls == [(COMMIT, [TARGET, "linux-x64-musl"]), (COMMIT, ["linux-arm64"])]
+    for target, runtime in built.items():
+        with tarfile.open(runtime.archive) as archive:
+            assert archive.extractfile("node/bin/node").read().decode() == f"node for {target}"
+        assert runtime.key == runtime_key(SOURCE, target)
+
+
+def test_a_finished_build_is_read_without_a_lock(tmp_path):
+    # A shared cache on Lustre may refuse flock; reading what is already built must not need it.
+    with patch.object(source_runtime, "_build", side_effect=fake_build([])):
+        built = build_source_runtime(SOURCE, TARGET, tmp_path)
+    with patch.object(source_runtime, "install_lock", side_effect=AssertionError("no lock to read a build")):
+        assert source_runtime.find_source_runtime(SOURCE, TARGET, tmp_path) == built
+        assert build_source_runtime(SOURCE, TARGET, tmp_path, build=False) == built
+
+
+def test_a_damaged_or_foreign_build_is_not_used(tmp_path):
+    with patch.object(source_runtime, "_build", side_effect=fake_build([])):
+        built = build_source_runtime(SOURCE, TARGET, tmp_path)
+    manifest = built.archive.with_name(MANIFEST)
+    record = json.loads(manifest.read_text())
+    for change in ({"node_version": "20.0.0"}, {"commit": "0" * 40}, {"layout": "older"}):
+        manifest.write_text(json.dumps(record | change))
+        assert source_runtime.find_source_runtime(SOURCE, TARGET, tmp_path) is None, change
+    manifest.write_text(json.dumps(record))
+    built.archive.write_bytes(built.archive.read_bytes() + b"truncated copy")
+    assert source_runtime.find_source_runtime(SOURCE, TARGET, tmp_path) is None
+
+
+def test_without_building_a_missing_runtime_is_an_error(tmp_path):
+    with patch.object(source_runtime, "_build", side_effect=AssertionError("must not build")):
+        with pytest.raises(source_runtime.MissingSourceRuntime, match="No prebuilt Pi runtime.*source_runtime"):
+            build_source_runtime(SOURCE, TARGET, tmp_path, build=False)
+
+
+def test_the_cache_key_covers_what_changes_the_build():
+    with patch.object(source_runtime, "NODE_VERSION", "22.20.0"):
+        newer_node = runtime_key(SOURCE, TARGET)
+    with patch.object(source_runtime, "LAYOUT", "pi-source-runtime-v2"):
+        newer_layout = runtime_key(SOURCE, TARGET)
+    assert len({runtime_key(SOURCE, TARGET), newer_node, newer_layout}) == 3
+
+
+def test_cli_prebuilds_and_validates_the_cache(tmp_path, capsys):
+    arguments = ["--repository", REPOSITORY, "--commit", COMMIT, "--cache-dir", str(tmp_path)]
+    targets = ["--target", TARGET, "--target", "linux-x64-musl"]
+    assert source_runtime.main([*arguments, *targets, "--validate-only"]) == 1
+    keys = {target: runtime_key(SOURCE, target) for target in (TARGET, "linux-x64-musl")}
+    assert capsys.readouterr().out.splitlines() == [f"{t} {k} missing" for t, k in keys.items()]
+    with patch.object(source_runtime, "_build", side_effect=fake_build([])):
+        assert source_runtime.main([*arguments, *targets]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{t} {k} ok" for t, k in keys.items()]
+    with patch.object(source_runtime, "install_lock", side_effect=AssertionError("validation takes no lock")):
+        assert source_runtime.main([*arguments, *targets, "--validate-only"]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{t} {k} ok" for t, k in keys.items()]
+
+
+def test_cli_entry_point_runs_as_a_module(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "responses_api_agents.pi_agent.source_runtime",
+            "--repository",
+            REPOSITORY,
+            "--commit",
+            COMMIT,
+            "--target",
+            TARGET,
+            "--cache-dir",
+            str(tmp_path),
+            "--validate-only",
+        ],
+        cwd=Path(__file__).parents[3],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert (result.returncode, result.stdout.split()[-1]) == (1, "missing"), result.stderr
 
 
 def test_node_download_must_match_its_published_checksum(tmp_path):
@@ -478,8 +566,8 @@ async def test_sessions_share_one_build_and_retry_a_failed_one(setup, tmp_path):
     release = threading.Event()
     calls = []
 
-    def build(source, target, cache_dir):
-        calls.append((source, target, cache_dir))
+    def build(source, target, cache_dir, *, build):
+        calls.append((source, target, cache_dir, build))
         release.wait(5)
         if len(calls) == 1:
             raise RuntimeError("repository unreachable")
@@ -492,7 +580,32 @@ async def test_sessions_share_one_build_and_retry_a_failed_one(setup, tmp_path):
         results = await asyncio.gather(*first, return_exceptions=True)
         assert [str(result) for result in results] == ["repository unreachable"] * 3
         assert await agent._source_runtime(TARGET) == "built"
-    assert calls == [(SOURCE, TARGET, tmp_path)] * 2
+    assert calls == [(SOURCE, TARGET, tmp_path, True)] * 2
+
+
+async def test_a_missing_prebuild_refuses_the_session_when_building_is_off(setup, tmp_path):
+    agent, sandbox = setup
+    runtime, _ = source_sandbox(agent, sandbox, SimpleNamespace(key="k" * 24))
+    agent.config.pi_source_cache_dir = str(tmp_path)
+    agent.config.pi_source_build = False
+    with patch.object(source_runtime, "_build", side_effect=AssertionError("the session must not build")):
+        with pytest.raises(AgentSeedRejectedError, match="No prebuilt Pi runtime") as refused:
+            await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    assert refused.value.status_code == 422
+    assert not any(path.endswith("/pi-runtime.tar.gz") for path in sandbox.files)
+
+
+async def test_a_prebuilt_runtime_is_used_when_building_is_off(setup, tmp_path):
+    agent, sandbox = setup
+    with patch.object(source_runtime, "_build", side_effect=fake_build([])):
+        built = build_source_runtime(SOURCE, TARGET, tmp_path)
+    runtime, _ = source_sandbox(agent, sandbox, built)
+    agent.config.pi_source_cache_dir = str(tmp_path)
+    agent.config.pi_source_build = False
+    with patch.object(source_runtime, "_build", side_effect=AssertionError("the session must not build")):
+        await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    assert agent._session_records["pi-session"].state.runtime == runtime
+    assert any(path.endswith("/pi-runtime.tar.gz") for path in sandbox.files)
 
 
 async def test_host_path_refuses_pi_source(setup):
