@@ -28,7 +28,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 
-from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.base_responses_api_agent import AgentSeedRejectedError
 from nemo_gym.sandbox import AsyncSandbox
 from responses_api_agents.pi_agent.source_runtime import (
     CLI,

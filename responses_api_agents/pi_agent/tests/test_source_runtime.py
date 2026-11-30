@@ -19,7 +19,7 @@ from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.base_responses_api_agent import AgentSeedRejectedError
 from responses_api_agents.pi_agent import runtime_providers, source_runtime
 from responses_api_agents.pi_agent.app import PiAgentConfig
 from responses_api_agents.pi_agent.source_runtime import (

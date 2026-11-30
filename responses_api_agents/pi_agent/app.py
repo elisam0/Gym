@@ -36,7 +36,6 @@ from nemo_gym.agent_utils.sandbox_session import HARNESS_RUNNER_FILE, HARNESS_RU
 from nemo_gym.agent_utils.task_timeout import AGENT_TIMEOUT_METADATA_KEY, resolve_agent_timeout
 from nemo_gym.base_responses_api_agent import (
     AgentCloseSessionResponse,
-    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
     AgentSessionState,
