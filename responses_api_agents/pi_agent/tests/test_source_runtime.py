@@ -773,3 +773,16 @@ async def test_host_path_refuses_pi_source(setup):
     with pytest.raises(HTTPException) as refused:
         await agent._run_pi("task", None)
     assert refused.value.status_code == 422
+
+
+@pytest.mark.parametrize("names", ["source", "runtime"], ids=["source-setting-aliases", "runtime-settings"])
+def test_cache_settings_select_prebuilt_runtime(tmp_path, names):
+    overrides = {f"pi_{names}_cache_dir": str(tmp_path), f"pi_{names}_build": False}
+    if names == "source":
+        with pytest.warns(DeprecationWarning, match="is deprecated"):
+            settings = config(**overrides)
+    else:
+        settings = config(**overrides)
+    selected = runtime_providers.select_runtime_provider(settings, builds={})
+    assert selected.cache_dir == tmp_path
+    assert selected.build is False

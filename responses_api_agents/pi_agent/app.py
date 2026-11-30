@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import warnings
 from asyncio import Semaphore
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -30,7 +31,7 @@ from typing import Any, ClassVar, Literal, Optional
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.agent_outcome import AgentOutcome
 from nemo_gym.agent_utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
@@ -727,6 +728,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         ),
     )
     pi_runtime_cache_dir: Optional[str] = Field(
+        validation_alias=AliasChoices("pi_runtime_cache_dir", "pi_source_cache_dir"),
         default=None,
         description=(
             "Where the host keeps runtimes built for `pi_source` or `pi_release_upload` "
@@ -734,6 +736,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         ),
     )
     pi_runtime_build: bool = Field(
+        validation_alias=AliasChoices("pi_runtime_build", "pi_source_build"),
         default=True,
         description=(
             "Build a `pi_source` or `pi_release_upload` runtime the cache lacks on the first session that needs it. "
@@ -851,6 +854,19 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         if self.log_requests and self.sandbox_logs_dir is None:
             raise ValueError("log_requests requires sandbox_logs_dir")
         return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_source_cache_aliases(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            for field in ("cache_dir", "build"):
+                if f"pi_source_{field}" in value:
+                    warnings.warn(
+                        f"pi_source_{field} is deprecated; use pi_runtime_{field}",
+                        DeprecationWarning,
+                        stacklevel=2,
+                    )
+        return value
 
     @model_validator(mode="after")
     def _one_pi_runtime(self) -> "PiAgentConfig":

@@ -469,3 +469,7 @@ with `model_and_tools`, also list `resources_servers` for the tool servers.
 The policy is only as strong as the OpenSandbox server's egress mode. In `dns` mode only name resolution is filtered,
 so a hard-coded IP bypasses the policy; `dns+nft` also enforces it at the IP layer. Use `dns+nft` for full isolation
 (see [OpenSandbox](../../fern/versions/latest/pages/infrastructure/sandbox/opensandbox.mdx#network-policy)).
+
+The evaluation branch also accepts `pi_source_cache_dir` and `pi_source_build` as deprecated input aliases for
+`pi_runtime_cache_dir` and `pi_runtime_build`. These aliases keep existing source configurations from silently
+falling back to a checkout-local cache or enabling builds on evaluation nodes.
