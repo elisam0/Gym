@@ -994,6 +994,12 @@ NeMoGymToolChoice: TypeAlias = Union[
 ]
 
 
+class _ReasoningWithMax(Reasoning):
+    """Reasoning controls accepted by the model server, including maximum effort."""
+
+    effort: ReasoningEffort | Literal["max"] | None = None
+
+
 class NeMoGymResponseCreateParamsNonStreaming(BaseModel):
     """
     This class is a copy of openai.types.responses.response_create_params.ResponseCreateParamsNonStreaming
@@ -1030,7 +1036,7 @@ class NeMoGymResponseCreateParamsNonStreaming(BaseModel):
     parallel_tool_calls: bool = True  # OpenAI default
     previous_response_id: Optional[str] = None
     prompt: Optional[ResponsePromptParam] = None
-    reasoning: Optional[Reasoning] = None
+    reasoning: _ReasoningWithMax | None = None
     service_tier: Optional[Literal["auto", "default", "flex", "scale", "priority"]] = None
     store: Optional[bool] = None
     # These fields mirror the SDK request schema.
@@ -1508,7 +1514,7 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
     presence_penalty: Optional[float] = None
     prompt_cache_key: Optional[str] = None
     prompt_cache_retention: Optional[Literal["in_memory", "24h"]] = None
-    reasoning_effort: Optional[ReasoningEffort] = None
+    reasoning_effort: ReasoningEffort | Literal["max"] | None = None
     response_format: Optional[ResponseFormat] = None
     seed: Optional[int] = None
     safety_identifier: Optional[str] = None

@@ -66,7 +66,7 @@ def restricted_network_policy(provider_name: str, urls: list[str]) -> dict[str, 
         raise ValueError("Restricted network access requires the OpenSandbox network-policy provider")
     targets = set()
     for url in urls:
-        targets.add(_reachable_host(url))
+        targets.add(_reachable_host(url).rstrip("."))
     return {"defaultAction": "deny", "egress": [{"action": "allow", "target": t} for t in sorted(targets)]}
 
 
