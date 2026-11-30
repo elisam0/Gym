@@ -15,6 +15,7 @@
 
 """Prepare SWE-bench Pro data and pin its per-instance evaluator assets."""
 
+import argparse
 import json
 import tarfile
 import urllib.request
@@ -194,5 +195,28 @@ def prepare(
     return output_fpath
 
 
+def main(argv: list[str] | None = None) -> Path:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUTPUT_FPATH, help="Prepared JSONL file to write.")
+    parser.add_argument(
+        "--upstream-root",
+        type=Path,
+        help="Extracted SWE-bench_Pro-os checkout at the pinned commit; downloaded when omitted.",
+    )
+    parser.add_argument(
+        "--image-digest-cache",
+        type=Path,
+        help="Image digest cache file to read and write; share it to reuse the same image digests across checkouts.",
+    )
+    args = parser.parse_args(argv)
+    if args.image_digest_cache is not None:
+        args.image_digest_cache.parent.mkdir(parents=True, exist_ok=True)
+    return prepare(
+        upstream_root=args.upstream_root,
+        output_fpath=args.output,
+        image_digest_cache_fpath=args.image_digest_cache,
+    )
+
+
 if __name__ == "__main__":
-    prepare()
+    main()

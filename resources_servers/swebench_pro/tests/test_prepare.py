@@ -129,3 +129,20 @@ def test_prepare_recovers_digests_from_partial_output(tmp_path) -> None:
     prepared = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     assert resolved_tags == ["new-tag"]
     assert [row["image_digest"] for row in prepared] == ["sha256:cached", "sha256:new"]
+
+
+def test_main_passes_flags_to_prepare(tmp_path, monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(prepare_module, "prepare", lambda **kwargs: calls.append(kwargs) or tmp_path)
+    cache = tmp_path / "shared" / "digests.json"
+
+    prepare_module.main(
+        ["--output", str(tmp_path / "out.jsonl"), "--upstream-root", str(tmp_path), "--image-digest-cache", str(cache)]
+    )
+    prepare_module.main([])
+
+    assert calls == [
+        {"upstream_root": tmp_path, "output_fpath": tmp_path / "out.jsonl", "image_digest_cache_fpath": cache},
+        {"upstream_root": None, "output_fpath": prepare_module.OUTPUT_FPATH, "image_digest_cache_fpath": None},
+    ]
+    assert cache.parent.is_dir()
