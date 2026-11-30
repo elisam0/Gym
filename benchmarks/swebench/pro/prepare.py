@@ -15,7 +15,6 @@
 
 """Prepare SWE-bench Pro data and pin its per-instance evaluator assets."""
 
-import argparse
 import json
 import tarfile
 import urllib.request
@@ -28,7 +27,7 @@ from urllib.parse import quote
 
 from datasets import load_dataset
 
-from nemo_gym.config import get_hf_token
+from nemo_gym.config import get_global_config_dict, get_hf_token
 
 
 UPSTREAM_COMMIT = "ca10a60a5fcae51e6948ffe1485d4153d421e6c5"  # pragma: allowlist secret
@@ -195,27 +194,18 @@ def prepare(
     return output_fpath
 
 
-def main(argv: list[str] | None = None) -> Path:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=OUTPUT_FPATH, help="Prepared JSONL file to write.")
-    parser.add_argument(
-        "--upstream-root",
-        type=Path,
-        help="Extracted SWE-bench_Pro-os checkout at the pinned commit; downloaded when omitted.",
-    )
-    parser.add_argument(
-        "--image-digest-cache",
-        type=Path,
-        help="Image digest cache file to read and write; share it to reuse the same image digests across checkouts.",
-    )
-    args = parser.parse_args(argv)
-    if args.image_digest_cache is not None:
-        args.image_digest_cache.parent.mkdir(parents=True, exist_ok=True)
-    return prepare(
-        upstream_root=args.upstream_root,
-        output_fpath=args.output,
-        image_digest_cache_fpath=args.image_digest_cache,
-    )
+def main() -> Path:
+    # Optional Hydra overrides named like prepare()'s parameters, e.g. `+image_digest_cache_fpath=/shared/digests.json`.
+    # A shared digest cache lets fresh checkouts reuse the same image digests instead of resolving the tags again.
+    config = get_global_config_dict()
+    kwargs = {
+        name: Path(config[name])
+        for name in ("output_fpath", "upstream_root", "image_digest_cache_fpath")
+        if config.get(name) is not None
+    }
+    if "image_digest_cache_fpath" in kwargs:
+        kwargs["image_digest_cache_fpath"].parent.mkdir(parents=True, exist_ok=True)
+    return prepare(**kwargs)
 
 
 if __name__ == "__main__":
