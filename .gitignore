@@ -238,6 +238,8 @@ env.yaml
 # Install lock and install record of the Node.js toolchains that CLI agents install on first local use
 responses_api_agents/*/.*_node.lock
 responses_api_agents/*/.*_node.installed
+# Pi runtimes built from a pinned repository commit
+responses_api_agents/pi_agent/.pi_source_runtimes/
 
 # cvdp generic agent provisioned harness deps (portable python/node + CLIs, built at runtime)
 responses_api_agents/cvdp_agent/deps/
