@@ -131,18 +131,26 @@ def test_prepare_recovers_digests_from_partial_output(tmp_path) -> None:
     assert [row["image_digest"] for row in prepared] == ["sha256:cached", "sha256:new"]
 
 
-def test_main_passes_flags_to_prepare(tmp_path, monkeypatch) -> None:
+def test_main_passes_overrides_to_prepare(tmp_path, monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(prepare_module, "prepare", lambda **kwargs: calls.append(kwargs) or tmp_path)
     cache = tmp_path / "shared" / "digests.json"
 
-    prepare_module.main(
-        ["--output", str(tmp_path / "out.jsonl"), "--upstream-root", str(tmp_path), "--image-digest-cache", str(cache)]
+    monkeypatch.setattr(
+        prepare_module,
+        "get_global_config_dict",
+        lambda: {
+            "output_fpath": str(tmp_path / "out.jsonl"),
+            "upstream_root": str(tmp_path),
+            "image_digest_cache_fpath": str(cache),
+        },
     )
-    prepare_module.main([])
+    prepare_module.main()
+    monkeypatch.setattr(prepare_module, "get_global_config_dict", lambda: {})
+    prepare_module.main()
 
     assert calls == [
-        {"upstream_root": tmp_path, "output_fpath": tmp_path / "out.jsonl", "image_digest_cache_fpath": cache},
-        {"upstream_root": None, "output_fpath": prepare_module.OUTPUT_FPATH, "image_digest_cache_fpath": None},
+        {"output_fpath": tmp_path / "out.jsonl", "upstream_root": tmp_path, "image_digest_cache_fpath": cache},
+        {},
     ]
     assert cache.parent.is_dir()
