@@ -6,14 +6,7 @@ verification, and cleanup. Pi borrows the sandbox and runs its own model/tool lo
 
 [configs/pi_agent.yaml](configs/pi_agent.yaml) is the default agent configuration. Benchmark
 and agent settings are independent; the run configuration connects them through the
-Environment Server.
-
-Training token-ID capture is off by default. With `model_server`, model calls go to the Gym Model Server under
-the rollout's prefix. Run-level `token_id_capture.enabled: true` and either the agent's `token_id_capture: true`
-or run-level `token_id_capture.all_agents: true` route those calls through capture. Capture also needs a capture
-store and a model backend that returns token IDs (see
-[Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
-No training capture run has validated this agent.
+Environment Server. This harness is currently for evaluation; token IDs and logprobs are not wired up.
 
 ## Configure and run
 
@@ -81,22 +74,6 @@ install or rebind one. The existing `--agent-type` swap and automatic benchmark-
 still depend on legacy Agent-to-Resources bindings; they are not equivalent to this workflow.
 A new pairing does not need another combined preset.
 
-`configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
-such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
-agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
-model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
-on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
-harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), which OpenSandbox otherwise ends after
-10 minutes. Supply the image in `sandbox_config.image`; set other `sandbox_config` keys under the profile's own
-instance name, `pi_agent.responses_api_agents.pi_agent.sandbox_config`. Like `pi_sandboxed_agent`'s profile, it sets
-`network_access: model_only`, so the sandbox reaches only the model server; a search preset overrides it with
-`model_and_tools`. A restricted sandbox cannot download Pi, so supply `sandbox_runtime_dir`, or set it to `null` for
-an image prebaked at the default path.
-
-HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
-Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
-benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
-
 ## Runtime and model requirements
 
 Use an exact `pi_version` (default **0.80.2**), and a Gym `model_server`.
@@ -114,10 +91,7 @@ also need patchelf so Pi's Node can use a private, checksum-verified C++ library
 replacing the task's system library. The pinned Node version has no arm64 musl build.
 The provider must support sandbox exec and file upload/download.
 Installation needs network access to nodejs.org and npm; musl also uses unofficial-builds.nodejs.org
-and, for the older C++ runtime fallback, dl-cdn.alpinelinux.org. An image without that access can carry the
-runtime instead: set `sandbox_runtime_dir` to the directory `install_pi_runtime.sh` produces, copied whole
-(`node/`, `pi/` and, on older Alpine, `libstdcpp/`), and setup checks that it runs `pi_version` rather than
-installing one. A runtime that is missing or runs another version refuses the seed with HTTP 422.
+and, for the older C++ runtime fallback, dl-cdn.alpinelinux.org.
 
 ### Pi built from a repository commit
 
@@ -130,8 +104,9 @@ pi_source:
   commit: 71023aec1546d6d677a65669c5665c0927ce0dd0       # a full 40-character SHA, never a branch or tag
 ```
 
-The Gym server host builds the runtime once per commit and sandbox platform, on the first session that needs it: it fetches the commit, runs `npm ci --ignore-scripts` and `npm run build` in Pi's monorepo with Node 22.19.0, packs the CLI package and the workspace packages it depends on, and installs them with their npm dependencies into the layout `install_pi_runtime.sh` produces, with the sandbox platform's Node binary (glibc x86_64 and aarch64, musl x86_64). The build takes about a minute and is cached in `pi_runtime_cache_dir` (default `.pi_source_runtimes` beside this README); concurrent sessions and workers wait for one build. Each session uploads the runtime (about 65 MB) into its sandbox and unpacks it under `/tmp/nemo-gym-pi-source-<key>`, then checks that it starts and that its `source.json` names the commit. So the sandbox needs no network access for Pi, only to the model server.
+The Gym server host builds the runtime once per commit and sandbox platform, on the first session that needs it: it fetches the commit, runs `npm ci --ignore-scripts` and `npm run build` in Pi's monorepo with Node 22.19.0, packs the CLI package and the workspace packages it depends on, and installs them with their npm dependencies into the layout `install_pi_runtime.sh` produces, with the sandbox platform's Node binary (glibc x86_64 and aarch64, musl x86_64). The build takes about a minute and is cached in `pi_runtime_cache_dir` (default `.pi_source_runtimes` beside this README); concurrent sessions and workers wait for one build. Each session uploads the runtime (about 65 MB) into its sandbox in 1 MiB parts (at most four parts staged or uploading per worker) and unpacks it under `/tmp/nemo-gym-pi-source-<key>`, then checks that it starts and that its `source.json` names the commit. So the sandbox needs no network access for Pi, only to the model server.
 
+- Each host build command has a 600-second timeout that kills its process group; Node downloads have a 120-second socket timeout. A failed build can be retried by a later session.
 - The host needs git access to the repository (credentials come from the host's git configuration or the `GIT_CONFIG_*` environment; they are removed from URLs in logs and metadata), and network access to nodejs.org, the npm registry and, for Pi's build, the model catalogs it downloads (models.dev, OpenRouter and others; Gym supplies its own model configuration, so these only fill Pi's built-in catalog).
 - A musl image must already provide `libstdc++`: unlike `install_pi_runtime.sh`, setup cannot install it offline. A runtime that does not start refuses the seed with HTTP 422.
 - To keep the build off the evaluation host (no git, npm or nodejs.org access there), prebuild the runtimes into the cache and set `pi_runtime_build: false`, so a session reads only the cache (without a lock, so a shared filesystem such as Lustre serves it) and a missing runtime refuses the session with HTTP 422:
@@ -143,11 +118,7 @@ The Gym server host builds the runtime once per commit and sandbox platform, on 
 
   It builds every target from one checkout and prints one line per target: the platform, its entry under the cache directory and `ok` or `missing`. `--validate-only` only checks and exits 1 when one is missing. An entry is keyed by the build layout, Node version, repository, commit and platform; its `manifest.json`, written last, records the archive's SHA-256, which a read checks.
 - Response metadata records `pi_source_repository` and `pi_source_commit` instead of `pi_version`.
-- `pi_source` excludes `pi_version`, `pi_release_upload` and `sandbox_runtime_dir`, and applies to sandbox sessions only; the local CLI path refuses it.
-
-### A release uploaded from the host
-
-`pi_release_upload: true` runs the release `pi_version` the same way: the host installs `@earendil-works/pi-coding-agent@<pi_version>` with its dependencies and the platform's Node into the same cache (`--release <pi_version>` prebuilds it), and each session uploads it, so a sandbox without network access (a restricted benchmark) runs a release too. The runtime's `source.json` names the package and version, which setup checks, and the response metadata records `pi_version` as for an install in the sandbox. It excludes `pi_source` and `sandbox_runtime_dir`; the local CLI path installs the release as usual.
+- `pi_source` excludes `pi_version`, and applies to sandbox sessions only; the local CLI path refuses it.
 - The adapter's argv, extensions and event parsing were written against Pi 0.80.x. A build of Pi 1.3.0 runs a sandbox session end to end, with tool calls, but a fork that changes Pi's CLI flags, JSON event stream or extension API can break the adapter.
 
 The Node runtime, Pi package, and private `PI_CODING_AGENT_DIR` are outside the task repository.
@@ -198,37 +169,14 @@ extra-argument, and environment overrides; those remain available on the local p
 
 ## Requests and settings
 
-Sandbox session input is one user message, optionally preceded by a system message. The user message
-may include images as base64 data-URI `input_image` parts. The adapter stages each image at
-`/tmp/nemo-gym-media/<sha256>.<extension>`, a path named by the image's content, and passes it to Pi as an
-`@file` argument, so the same task gives Pi the same prompt in every sandbox. Staging is part of the
-activation: it spends the agent timeout, and closing the session stops it. Staged images stay in a
-borrowed sandbox after the session ends. A session declares image input on the Gym model when the prompt
-has images or when the agent configuration sets `image_input: true`. With image input declared, Pi also sends the
-model images its tools return, such as task files it reads, and a text-only deployment rejects those requests.
-Without it, Pi replaces such an image with a note saying it was omitted. Set `image_input: true` for a vision model
-whose tasks keep their images in the sandbox, where the prompt has none.
-Images in the system message and image URLs are rejected. Both sandbox
+Sandbox session input is one text user message, optionally preceded by a system message. Both sandbox
 and local execution combine the configured system prompt, request `instructions`, and input
 system message in that order. Sampling and chat-template settings belong on the Gym Model Server.
 Sandbox sessions reject unsupported request controls before execution.
 
-Pi decides how to send each attached file:
-
-- Pi adds a `<file name="<sandbox path>">` tag to the end of the prompt text for each file, and sends the
-  images after all the text, so the order of text and images in the request is not kept.
-- Pi recognizes an image from its leading bytes, not from the declared media type. Pi inlines a file it
-  does not recognize as an image, such as an animated PNG, into the prompt as text.
-- Sessions turn off Pi's image resizing (`images.autoResize` in `settings.json`), so images reach the model
-  as the environment sent them, both prompt images and images the read tool returns.
-- The `detail` field of an `input_image` part has no effect.
-
-Saved trajectories record the user prompt's text but not its images.
-
 Set the agent configuration's `max_output_tokens` for a per-model-call output cap, including
-reasoning tokens. Under the default `output_token_policy: fixed`, an adapter-owned Pi extension applies it as
-`max_tokens`, preserving any smaller upstream cap; under `remaining_context` the extension removes the cap
-(see [Local CLI compatibility](#local-cli-compatibility)). Limits must be positive JavaScript-safe integers. Request-level
+reasoning tokens. An adapter-owned Pi extension applies it as `max_tokens`, preserving any
+smaller upstream cap. Limits must be positive JavaScript-safe integers. Request-level
 `max_output_tokens` is rejected in sandbox sessions because a total-response budget is not implemented. Model Server
 configuration must not replace the agent's cap with a larger value. Enforcement is tested with Pi 0.80.2.
 
@@ -261,7 +209,7 @@ Services must use task-owned files rather than the temporary agent session direc
 The supervisor and the runner above Pi are bash scripts, so a task agent's
 `pkill -f python3`, `pkill python3` or `killall python3` does not end Pi.
 
-Harness execution uses `nemo_gym.agents.utils.sandbox_session.SandboxSession`, shared with Hermes.
+Harness execution uses `nemo_gym.agent_utils.sandbox_session.SandboxSession`, shared with Hermes.
 The adapter stages its worker input and collects its own output. The shared session
 uploads the supervisor at activation and owns its control files and log access; the common lifecycle
 confirms process cleanup, captures artifacts, then releases the provider connection or
@@ -304,55 +252,28 @@ detail, not a separate endpoint or a setup step users must run.
 - `pi_version`: npm version to pin on install (null means latest on the local path; sandbox sessions require an exact version)
 - `resources_server`: required only for the agent's existing `/run` endpoint, not for sandbox sessions or direct `/v1/responses`
 - `sandbox_install_timeout_seconds`: sandbox runtime installation timeout (default 600)
-- `sandbox_runtime_dir`: absolute sandbox path of a preinstalled runtime to use instead of installing one
-  (default none)
 - `pi_source`: `{repository, commit}` of a Pi monorepo to build on the host and upload instead of installing `pi_version` (default none; requires `pi_version: null`)
-- `pi_release_upload`: install the release `pi_version` on the host and upload it instead of installing it in the sandbox (default false)
-- `pi_runtime_cache_dir`: host directory for runtimes built from `pi_source` or for `pi_release_upload` (default `.pi_source_runtimes` here)
-- `pi_runtime_build`: build such a runtime the cache lacks on the first session that needs it (default true); false reads only prebuilt runtimes
-- `network_access`: egress of a sandbox the agent creates: `inherit` (default, the provider's network),
-  `model_only`, or `model_and_tools`; OpenSandbox only
+- `pi_runtime_cache_dir`: host directory for prebuilt source and release runtimes (default `.pi_source_runtimes` here)
+- `pi_runtime_build`: build a source or release runtime the cache lacks on the first session that needs it (default true); false reads only prebuilt runtimes
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
   shorter tool-requested deadlines are preserved
 - `sandbox_mcp_timeout_seconds`: maximum time of each call to a granted MCP tool (default 300)
 - `finish_tool_names`: granted MCP tools whose successful call ends a sandbox session's run; only one required
   grant may offer each (default none; uses Pi's `terminate`, available from Pi 0.69.0)
 - `session_close_timeout_seconds`: sandbox process cleanup timeout (default 60)
-- `thinking_level_map`: the generated model's Pi `thinkingLevelMap`, e.g. `{max: max}` so that
-  `thinking: max` sends `reasoning_effort: "max"` (with `provider_compat.supportsReasoningEffort: true`).
-  `thinking: max` needs `pi_version` 0.80.6 or later (the default pin is 0.80.2)
-- `provider_compat`: Pi compat flags merged over the generated provider's
-  (`supportsDeveloperRole` and `supportsReasoningEffort` off)
-- `settings`: extra `settings.json` entries merged over Gym's, e.g. `{retry: {maxRetries: 10}}`
 
-Sandbox-session settings for running Pi the way a harness started in the task container runs, for
-benchmarks that grade such a harness:
+For an npm release with the same prebuild and upload path, set `pi_version: "1.3.0"`,
+`pi_release_upload: true`, and `pi_source: null`. Prebuild with:
 
-- `sandbox_env`: further environment for Pi and its tools, e.g. `{PI_OFFLINE: "1"}`
-- `sandbox_runtime_guards`: Gym's bash cap and system-prompt note (default true); false runs Pi's own tools
-  and system prompt unchanged
-- `session_prompt_cache_key`: send one `prompt_cache_key` per session with every model call, so a gateway
-  that routes on it keeps the session on one replica
-- `sandbox_logs_dir`, `log_requests`: a sandbox log directory (e.g. Harbor's `/logs/agent`) for Pi's JSON
-  events without the streaming deltas (`pi.txt`, written when the run is collected), its stderr
-  (`pi_stderr.txt`) and, with `log_requests`,
-  every model request without its conversation (`pi-requests.jsonl`; the first in full in
-  `pi-requests.first.json`)
-- `raise_oom_score_adj`: make Pi and its tools the memory-cgroup OOM killer's preferred victims
-  (`oom_score_adj` 1000, or 0 when the sandbox starts below zero)
-- `verify_after_agent_error`: return a failed run (nonzero or signalled exit, a terminal error, no terminal
-  assistant result) as a gradable `failed` response (`incomplete` at the deadline; the error is in
-  `metadata.graded_agent_error`), as Harbor grades after any agent exit, when cleanup is confirmed, the
-  harness runner started Pi (not its own exit 125, 126 or 127), any granted Gym MCP tools loaded (not exit
-  78), Pi ended at least one assistant turn or ran until its time limit, Pi's error for its last model call
-  (if any, even when Pi then exited nonzero) is not a transient model-endpoint failure (connection, timeout,
-  429 or 5xx, as Pi's retry classifier names them) and the sandbox still runs and answers a command. A model error Pi
-  reported itself is not graded here: it keeps its classified cause (`ng_agent_outcome`) for the Environment
-  Server's outcome policy. Anything else stays an execution error and the episode is retried.
+```bash
+python -m responses_api_agents.pi_agent.source_runtime --release 1.3.0 \
+  --target linux-x64 --target linux-x64-musl --cache-dir <pi_runtime_cache_dir>
+```
 
-Sandbox sessions drop Pi's streaming events (`message_update`, `tool_execution_update`), which repeat the
-whole partial message or tool output on every delta: the harness runner leaves them out of the event log that
-the adapter copies back (`events_exclude`). Pi's raw stdout in the session directory keeps every line.
+Set `pi_runtime_build: false` to require the shared prebuild for either source or release runs.
+Both use the `pi-host-runtime-v2` cache layout, with identity and archive SHA-256 in `manifest.json`.
+The input keys `pi_source_cache_dir` and `pi_source_build` remain accepted with deprecation warnings.
+`pi_release_upload` defaults to false, preserving installation inside the sandbox for ordinary npm runs.
 
 ## Results and limits
 
@@ -385,10 +306,8 @@ evidence or failed release retains the handle for retry. Cleanup is cooperative,
 
 ## Local CLI compatibility
 
-`auto_compaction` and `output_token_policy` apply to local runs and sandbox sessions alike. Under
-`output_token_policy`, `fixed` caps each request at `max_output_tokens`, and `remaining_context` drops the cap
-so the model server sizes the output from the context the request leaves. The optional per-call `bash_timeout`
-is local only; sandbox sessions use `sandbox_bash_timeout_seconds`. The dedicated
+Local settings retain `output_token_policy` (`fixed` or `remaining_context`),
+`auto_compaction`, and an optional per-call `bash_timeout`. The dedicated
 `pi_sandboxed_agent` also uses this local adapter inside its sandbox and supplies
 `mcp_servers` for authenticated Gym tools. Sandbox sessions take Resources tools from MCP grants
 instead and reject required HTTP tool grants rather than silently ignoring them.
@@ -448,28 +367,3 @@ It creates a sandbox, runs there, and destroys it on close; the default workdir 
 never triggers a replacement or host execution. With neither access nor a usable
 provider, setup fails. Verifiers that inspect task files must keep using a
 Resources-owned sandbox, since agent-owned sandboxes are gone before verification.
-
-`network_access: model_only` limits a created sandbox's egress to the model server's host;
-`model_and_tools` also allows the host of each MCP grant. Each allowed host is open on every port.
-Under `model_and_tools`, an MCP grant at an address the sandbox cannot reach, such as loopback, refuses the seed
-with a 422, even an optional one that `inherit` would skip; a required grant under `model_only` is refused too. The policy is
-set when the sandbox is created, so a session that borrows a task sandbox rejects any value other than `inherit`,
-and a `sandbox_config.provider_options.network_policy` cannot be combined with it. A created sandbox must reach
-the model server by address (`use_absolute_ip: true`). A borrowed sandbox relies on its owner's network policy,
-and the owner never learns which endpoints the agent needs: a deny-by-default owner must allow the model server
-itself, and a profile that sets `model_only` cannot be reused for a benchmark that supplies task sandboxes.
-
-A restricted sandbox cannot download Pi, so pair it with `sandbox_runtime_dir`, or with an image that already holds
-the runtime at the default path, `/tmp/nemo-gym-pi-node-22.19.0-<pi_version>`, with its `ready` marker.
-
-Allowing the model server's host opens every Gym server bound to that address, not only the model server. With
-`model_only`, set `absolute_ip_server_types: [responses_api_models]` so that only the model server leaves loopback;
-with `model_and_tools`, also list `resources_servers` for the tool servers.
-
-The policy is only as strong as the OpenSandbox server's egress mode. In `dns` mode only name resolution is filtered,
-so a hard-coded IP bypasses the policy; `dns+nft` also enforces it at the IP layer. Use `dns+nft` for full isolation
-(see [OpenSandbox](../../fern/versions/latest/pages/infrastructure/sandbox/opensandbox.mdx#network-policy)).
-
-The evaluation branch also accepts `pi_source_cache_dir` and `pi_source_build` as deprecated input aliases for
-`pi_runtime_cache_dir` and `pi_runtime_build`. These aliases keep existing source configurations from silently
-falling back to a checkout-local cache or enabling builds on evaluation nodes.

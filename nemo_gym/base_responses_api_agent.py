@@ -354,18 +354,6 @@ def _log_seed_refusal(agent_session_id: str, error: AgentSeedRejectedError) -> N
     LOG.warning("Refused agent session seed %s: %s", agent_session_id, error.detail)
 
 
-class AgentSessionConflictError(HTTPException, ValueError):
-    """Refuse an agent session request that conflicts with what this agent recorded for the session.
-
-    Examples: an ``agent_session_id`` already bound to another seed request, a close that names another episode,
-    a seed for a closed session, or an activation on another rollout route than the seed's. FastAPI answers it with
-    HTTP 409, which an environment server treats as terminal. It is also a ``ValueError`` for direct callers.
-    """
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(409, detail)
-
-
 class AgentSessionSetupError(Exception):
     """Retain incomplete setup for close while propagating the original setup error."""
 

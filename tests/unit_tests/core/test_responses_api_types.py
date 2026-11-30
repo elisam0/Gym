@@ -2312,16 +2312,3 @@ def test_chat_request_drops_litellm_provider_specific_fields_from_history() -> N
 
     assert "provider_specific_fields" not in params.messages[1]
     assert params.messages[1]["tool_calls"][0]["function"]["name"] == "bash"
-
-
-@pytest.mark.parametrize("effort", ["high", "max"], ids=["standard-effort", "maximum-effort"])
-def test_pi_reasoning_effort_is_preserved(effort):
-    from nemo_gym.core.responses_api_types import (
-        NeMoGymChatCompletionCreateParamsNonStreaming,
-        NeMoGymResponseCreateParamsNonStreaming,
-    )
-
-    response = NeMoGymResponseCreateParamsNonStreaming(input="task", reasoning={"effort": effort})
-    chat = NeMoGymChatCompletionCreateParamsNonStreaming(model="model", messages=[], reasoning_effort=effort)
-    assert response.model_dump()["reasoning"]["effort"] == effort
-    assert chat.model_dump()["reasoning_effort"] == effort

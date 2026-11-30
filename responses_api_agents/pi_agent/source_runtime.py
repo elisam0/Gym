@@ -24,9 +24,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -291,7 +293,10 @@ def _read_manifest(output: Path, spec: RuntimeSpec, target: str) -> SourceRuntim
     except (OSError, ValueError):
         return None
     if (
-        manifest.get("layout") != LAYOUT
+        not isinstance(manifest, dict)
+        or not isinstance(manifest.get("package_version"), str)
+        or not manifest["package_version"].strip()
+        or manifest.get("layout") != LAYOUT
         or manifest.get("node_version") != NODE_VERSION
         or manifest.get("identity") != spec.identity()
         or manifest.get("target") != target
@@ -309,14 +314,36 @@ def _read_manifest(output: Path, spec: RuntimeSpec, target: str) -> SourceRuntim
     )
 
 
-def _run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str:
+def _run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None, timeout_s: float = 600) -> str:
     message = redact(" ".join(command))
     LOG.info("pi_source: %s", message)
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, errors="replace")
-    if result.returncode != 0:
-        details = redact("\n".join(part for part in (result.stderr, result.stdout) if part))[-8000:]
-        raise RuntimeError(f"Building Pi failed: `{message}` exited {result.returncode}: {details}")
-    return result.stdout
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired as error:
+            # npm and build scripts spawn children that must release their pipes and the build lock too.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise RuntimeError(f"Building Pi timed out after {timeout_s}s: `{message}`") from error
+        if process.returncode != 0:
+            details = redact("\n".join(part for part in (stderr, stdout) if part))[-8000:]
+            raise RuntimeError(f"Building Pi failed: `{message}` exited {process.returncode}: {details}")
+    return stdout
+
+
+def _download(url: str, destination: Path) -> None:
+    with urllib.request.urlopen(url, timeout=120) as response, destination.open("wb") as output:  # noqa: S310
+        shutil.copyfileobj(response, output)
 
 
 def _toolchain(cache_dir: Path) -> Toolchain:
@@ -479,8 +506,8 @@ def _node_binary(target: str, cache_dir: Path) -> Path:
         try:
             archive = f"node-v{NODE_VERSION}-{target}.tar.gz"
             LOG.info("downloading %s/%s", dist, archive)
-            urllib.request.urlretrieve(f"{dist}/{archive}", download / archive)  # noqa: S310
-            urllib.request.urlretrieve(f"{dist}/SHASUMS256.txt", download / "SHASUMS256.txt")  # noqa: S310
+            _download(f"{dist}/{archive}", download / archive)
+            _download(f"{dist}/SHASUMS256.txt", download / "SHASUMS256.txt")
             expected = next(
                 (
                     line.split()[0]
@@ -489,7 +516,7 @@ def _node_binary(target: str, cache_dir: Path) -> Path:
                 ),
                 None,
             )
-            actual = hashlib.sha256((download / archive).read_bytes()).hexdigest()
+            actual = _sha256(download / archive)
             if expected != actual:
                 raise RuntimeError(f"{archive} does not match its SHA-256 in SHASUMS256.txt")
             with tarfile.open(download / archive, "r:gz") as tar:
