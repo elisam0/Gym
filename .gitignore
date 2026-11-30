@@ -237,6 +237,8 @@ env.yaml
 
 # NOOA agent per-rollout artifacts (trace files), see responses_api_agents/nooa_agent/README.md
 nooa-artifacts/
+# Pi runtimes pi_agent builds from a pi_source commit
+responses_api_agents/pi_agent/.pi_source_runtimes/
 
 # cvdp generic agent provisioned harness deps (portable python/node + CLIs, built at runtime)
 responses_api_agents/cvdp_agent/deps/
