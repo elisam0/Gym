@@ -145,6 +145,7 @@ from nemo_gym.rollout_store import RolloutStore
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.server_runtime.episode_types import EpisodeFailure, is_materialized_task_row
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled, managed_span
+from nemo_gym.telemetry.concurrency import AdjustableSemaphore
 from nemo_gym.telemetry.endpoints import ROLLOUT_ID_ATTRIBUTE
 from nemo_gym.telemetry.gym_metrics import (
     DISPATCH_NAME_ATTRIBUTE,
@@ -1283,6 +1284,16 @@ class SharedRolloutCollectionConfig(
             "If max_resident_rollout_tasks is set, active requests cannot exceed either limit."
         ),
     )
+    num_samples_in_parallel_file: str | None = Field(
+        default=None,
+        description=(
+            "A file that holds one number, read again every few seconds while the collection runs: the limit on "
+            "concurrent requests follows it, for capacity that changes during a run. A higher number starts "
+            "waiting rollouts at once, a lower one takes effect as running rollouts finish, and 0 starts no new "
+            "rollout. While the file is missing or holds no number, num_samples_in_parallel applies, which this "
+            "setting requires."
+        ),
+    )
     max_resident_rollout_tasks: Optional[int] = Field(
         default=None,
         ge=1,
@@ -2000,6 +2011,11 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
             raise ValueError(
                 "dispatch_budget_s requires num_samples_in_parallel or max_resident_rollout_tasks; "
                 "unbounded dispatch can POST the entire queue before the budget is re-checked"
+            )
+        if self.num_samples_in_parallel_file is not None and self.num_samples_in_parallel is None:
+            raise ValueError(
+                "num_samples_in_parallel_file requires num_samples_in_parallel, "
+                "the limit that applies while the file holds no number"
             )
         return self
 
@@ -2731,6 +2747,32 @@ def _missing_rollout_rows_counted_as_zero(
 
 
 _READ_JSONL_YIELD_INTERVAL_S = 0.01
+
+
+#: Seconds between two reads of ``num_samples_in_parallel_file``.
+PARALLEL_LIMIT_FILE_POLL_S = 2.0
+
+
+def _read_parallel_limit(fpath: Path) -> int | None:
+    """The number in ``num_samples_in_parallel_file``, or None while it is missing, empty, or not a count."""
+    try:
+        text = fpath.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 9 else None
+
+
+async def _follow_parallel_limit_file(semaphore: AdjustableSemaphore, fpath: Path) -> None:
+    """Keep the limit on concurrent requests at the number in the file, until cancelled."""
+    while True:
+        await asyncio.sleep(PARALLEL_LIMIT_FILE_POLL_S)
+        limit = await asyncio.to_thread(_read_parallel_limit, fpath)
+        if limit is not None and limit != semaphore.limit:
+            print(
+                f"Concurrent requests: {semaphore.limit} -> {limit} "
+                f"({semaphore.active} running, {semaphore.queued} waiting)"
+            )
+            semaphore.set_limit(limit)
 
 
 async def _read_jsonl(path: Path) -> List[Dict]:
@@ -3775,9 +3817,17 @@ class RolloutCollectionHelper(BaseModel):
             batch_tracker.write_status(batch_completed_rows, batch_failure_rows, force=True)
             print(f"Validated batch manifest and initialized status at {batch_tracker.status_fpath}")
         semaphore = nullcontext()
-        if config.num_samples_in_parallel:
+        parallel_limit_fpath = (
+            Path(config.num_samples_in_parallel_file) if config.num_samples_in_parallel_file else None
+        )
+        if config.num_samples_in_parallel and parallel_limit_fpath is None:
             print(f"Querying with {config.num_samples_in_parallel} concurrent requests")
             semaphore = Semaphore(config.num_samples_in_parallel)
+        elif config.num_samples_in_parallel:
+            from_file = _read_parallel_limit(parallel_limit_fpath)
+            parallel_limit = config.num_samples_in_parallel if from_file is None else from_file
+            print(f"Querying with {parallel_limit} concurrent requests; the limit follows {parallel_limit_fpath}")
+            semaphore = AdjustableSemaphore(parallel_limit, component="rollout_driver", limit_name="rollouts")
 
         # Resolve capture dirs once so each rollout's captured model calls can be folded
         # into its record below (uniform across agents; no-op when capture is off / dirs absent).
@@ -3922,6 +3972,14 @@ class RolloutCollectionHelper(BaseModel):
             if owned_token_source is not None:
                 output_files.push_async_callback(owned_token_source.close)
             output_files.enter_context(store)
+            if isinstance(semaphore, AdjustableSemaphore):
+                limit_follower = asyncio.create_task(_follow_parallel_limit_file(semaphore, parallel_limit_fpath))
+
+                async def stop_limit_follower() -> None:
+                    limit_follower.cancel()
+                    await asyncio.gather(limit_follower, return_exceptions=True)
+
+                output_files.push_async_callback(stop_limit_follower)
             if not config.retain_results_in_memory and config.upload_rollouts and exporters_enabled:
                 output_files.callback(
                     lambda: None if collection_succeeded else upload_spool_fpath.unlink(missing_ok=True)
