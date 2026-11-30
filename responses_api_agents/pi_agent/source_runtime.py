@@ -83,6 +83,24 @@ class PiSource(BaseModel):
     commit: str = Field(pattern=r"^[0-9a-f]{40}$", description="Full 40-character commit SHA to build.")
 
 
+class PiRelease(BaseModel):
+    """An exact npm release prepared on the host for sandbox upload."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+    @property
+    def repository(self) -> str:
+        return CLI_PACKAGE
+
+    @property
+    def commit(self) -> str:
+        return self.version
+
+
+RuntimeSource = PiSource | PiRelease
+
+
 @dataclass(frozen=True)
 class SourceRuntime:
     """A built runtime: the archive to unpack in a sandbox and what it was built from."""
@@ -100,7 +118,7 @@ def redact(text: str) -> str:
     return _URL_CREDENTIALS.sub(r"\1", text)
 
 
-def runtime_key(source: PiSource, target: str) -> str:
+def runtime_key(source: RuntimeSource, target: str) -> str:
     """The cache entry of one runtime: everything that changes what the build makes."""
     parts = (LAYOUT, NODE_VERSION, source.repository, source.commit, target)
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:24]
@@ -110,7 +128,7 @@ class MissingSourceRuntime(FileNotFoundError):
     """The cache holds no finished build of the runtime, and building it here is not allowed."""
 
 
-def find_source_runtime(source: PiSource, target: str, cache_dir: Path) -> SourceRuntime | None:
+def find_source_runtime(source: RuntimeSource, target: str, cache_dir: Path) -> SourceRuntime | None:
     """A finished build in `cache_dir`, or None. It takes no lock, so it reads a shared cache (Lustre) as it is.
 
     A build is finished once its manifest exists, which is written last, and the archive must have the checksum the
@@ -119,7 +137,7 @@ def find_source_runtime(source: PiSource, target: str, cache_dir: Path) -> Sourc
     return _read_manifest(Path(cache_dir) / runtime_key(source, target), source, target)
 
 
-def build_source_runtime(source: PiSource, target: str, cache_dir: Path, *, build: bool = True) -> SourceRuntime:
+def build_source_runtime(source: RuntimeSource, target: str, cache_dir: Path, *, build: bool = True) -> SourceRuntime:
     """The runtime for `target` from `cache_dir`, built there first when it is missing and `build` allows it."""
     found = find_source_runtime(source, target, cache_dir)
     if found is not None:
@@ -132,7 +150,7 @@ def build_source_runtime(source: PiSource, target: str, cache_dir: Path, *, buil
     return build_source_runtimes(source, [target], cache_dir)[target]
 
 
-def build_source_runtimes(source: PiSource, targets: list[str], cache_dir: Path) -> dict[str, SourceRuntime]:
+def build_source_runtimes(source: RuntimeSource, targets: list[str], cache_dir: Path) -> dict[str, SourceRuntime]:
     """Build (or reuse) the runtimes for `targets` from one checkout and build of Pi.
 
     Safe to call from several worker processes at once: the build holds a lock, and a waiter reuses what it built.
@@ -163,7 +181,7 @@ def build_source_runtimes(source: PiSource, targets: list[str], cache_dir: Path)
     return built
 
 
-def _store(source: PiSource, target: str, runtime: Path, package_version: str, cache_dir: Path) -> None:
+def _store(source: RuntimeSource, target: str, runtime: Path, package_version: str, cache_dir: Path) -> None:
     output = cache_dir / runtime_key(source, target)
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
@@ -193,7 +211,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _read_manifest(output: Path, source: PiSource, target: str) -> SourceRuntime | None:
+def _read_manifest(output: Path, source: RuntimeSource, target: str) -> SourceRuntime | None:
     try:
         manifest = json.loads((output / MANIFEST).read_text())
     except (OSError, ValueError):
@@ -253,7 +271,7 @@ def _download(url: str, destination: Path) -> None:
         shutil.copyfileobj(response, output)
 
 
-def _build(source: PiSource, targets: list[str], cache_dir: Path, work: Path) -> dict[str, str]:
+def _build(source: RuntimeSource, targets: list[str], cache_dir: Path, work: Path) -> dict[str, str]:
     """Check out and build Pi once, then lay out a runtime for each target in `work/runtime-<target>`."""
     host_node = _node_binary(_host_target(), cache_dir)
     env = os.environ | {
@@ -264,31 +282,36 @@ def _build(source: PiSource, targets: list[str], cache_dir: Path, work: Path) ->
     }
     npm = [str(host_node), str(host_node.parents[1] / "lib/node_modules/npm/bin/npm-cli.js")]
 
-    checkout = work / "src"
-    _checkout(source, checkout)
-    # Locked dependencies, without lifecycle scripts, then Pi's own build, as its release does.
-    _run([*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=checkout, env=env)
-    _run([*npm, "run", "build"], cwd=checkout, env=env)
+    if isinstance(source, PiRelease):
+        packages, root = {}, {}
+        dependencies = {CLI_PACKAGE: source.version}
+    else:
+        checkout = work / "src"
+        _checkout(source, checkout)
+        # Locked dependencies, without lifecycle scripts, then Pi's own build, as its release does.
+        _run([*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=checkout, env=env)
+        _run([*npm, "run", "build"], cwd=checkout, env=env)
 
-    packages = _cli_packages(checkout)
-    tarballs = work / "packages"
-    tarballs.mkdir()
-    packed = json.loads(
-        _run(
-            [
-                *npm,
-                "pack",
-                "--ignore-scripts",
-                "--json",
-                "--pack-destination",
-                str(tarballs),
-                *(f"--workspace={path}" for path in packages.values()),
-            ],
-            cwd=checkout,
-            env=env,
+        packages = _cli_packages(checkout)
+        tarballs = work / "packages"
+        tarballs.mkdir()
+        packed = json.loads(
+            _run(
+                [
+                    *npm,
+                    "pack",
+                    "--ignore-scripts",
+                    "--json",
+                    "--pack-destination",
+                    str(tarballs),
+                    *(f"--workspace={path}" for path in packages.values()),
+                ],
+                cwd=checkout,
+                env=env,
+            )
         )
-    )
-    root = json.loads((checkout / "package.json").read_text())
+        root = json.loads((checkout / "package.json").read_text())
+        dependencies = {item["name"]: f"file:{tarballs / item['filename']}" for item in packed}
     versions = {}
     for target in targets:
         cpu, libc, _ = TARGETS[target]
@@ -301,7 +324,7 @@ def _build(source: PiSource, targets: list[str], cache_dir: Path, work: Path) ->
                     "name": "nemo-gym-pi-runtime",
                     "private": True,
                     # Every package of Pi's own comes from this checkout; its other dependencies from the registry.
-                    "dependencies": {item["name"]: f"file:{tarballs / item['filename']}" for item in packed},
+                    "dependencies": dependencies,
                     **({"overrides": root["overrides"]} if root.get("overrides") else {}),
                 },
                 indent=1,
@@ -329,6 +352,8 @@ def _build(source: PiSource, targets: list[str], cache_dir: Path, work: Path) ->
         shutil.copy2(_node_binary(target, cache_dir), node / "node")
         # Pi is plain JavaScript, so the host's Node can report the version the sandbox's will.
         versions[target] = _run([str(host_node), str(runtime / CLI), "--version"], cwd=work, env=env).strip()
+        if isinstance(source, PiRelease) and versions[target] != source.version:
+            raise RuntimeError(f"Pi release {source.version} reports {versions[target]}")
         (runtime / SOURCE_RECORD).write_text(
             json.dumps(
                 {
@@ -465,15 +490,22 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m responses_api_agents.pi_agent.source_runtime",
         description="Build Pi from a repository at a commit for task sandboxes, into the cache pi_agent reads.",
     )
-    parser.add_argument("--repository", required=True, help="Git URL or path of Pi's monorepo, as pi_source names it")
-    parser.add_argument("--commit", required=True, help="Full 40-character commit SHA")
+    parser.add_argument("--repository", help="Git URL or path of Pi's monorepo, as pi_source names it")
+    parser.add_argument("--commit", help="Full 40-character commit SHA")
+    parser.add_argument("--release", help="Exact npm release to prebuild instead of a Git source")
     parser.add_argument("--target", action="append", required=True, choices=list(TARGETS), help="Sandbox platform")
     parser.add_argument("--cache-dir", required=True, type=Path, help="The cache: pi_agent's pi_source_cache_dir")
     parser.add_argument("--validate-only", action="store_true", help="Only check the cache holds finished builds")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if bool(args.release) == bool(args.repository or args.commit):
+        parser.error("give --release, or --repository and --commit")
     try:
-        source = PiSource(repository=args.repository, commit=args.commit)
+        source = (
+            PiRelease(version=args.release)
+            if args.release
+            else PiSource(repository=args.repository or "", commit=args.commit or "")
+        )
     except ValueError as error:
         parser.error(str(error))
     if args.validate_only:

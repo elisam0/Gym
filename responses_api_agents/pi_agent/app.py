@@ -90,6 +90,7 @@ from responses_api_agents.pi_agent.source_runtime import (
     TARGET_PROBE,
     TARGETS,
     MissingSourceRuntime,
+    PiRelease,
     PiSource,
     SourceRuntime,
     build_source_runtime,
@@ -667,6 +668,9 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "only; the response metadata records the repository and commit."
         ),
     )
+    pi_release_upload: bool = False
+    pi_runtime_cache_dir: str | None = None
+    pi_runtime_build: bool | None = None
     pi_source_cache_dir: str | None = Field(
         default=None,
         description=f"Where the host keeps runtimes built for `pi_source` (default `{DEFAULT_CACHE_DIR.name}` here).",
@@ -710,6 +714,8 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         # A run must report the Pi it ran: a commit and a release version cannot both describe it.
         if self.pi_source is not None and self.pi_version is not None:
             raise ValueError("pi_source builds Pi from a commit; set pi_version to null")
+        if self.pi_source is not None and self.pi_release_upload:
+            raise ValueError("pi_source and pi_release_upload both supply the runtime; set only one")
         return self
 
     @property
@@ -835,7 +841,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Pi session (exit {prepared.return_code}, "
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
-            if self.config.pi_source is not None:
+            if self.config.pi_source is not None or self.config.pi_release_upload:
                 state.runtime = await self._install_source_runtime(sandbox, directory, workdir)
             else:
                 # Install only the agent runtime in the existing task sandbox.
@@ -871,11 +877,14 @@ class PiAgent(SimpleResponsesAPIAgent):
         build = self._source_builds.get(target)
         if build is None or (build.done() and (build.cancelled() or build.exception() is not None)):
             # A failed build (say, an unreachable repository) is attempted again by the next session.
-            cache = Path(self.config.pi_source_cache_dir) if self.config.pi_source_cache_dir else DEFAULT_CACHE_DIR
+            configured_cache = self.config.pi_runtime_cache_dir or self.config.pi_source_cache_dir
+            cache = Path(configured_cache) if configured_cache else DEFAULT_CACHE_DIR
+            source = self.config.pi_source or PiRelease(version=self.config.pi_version)
+            should_build = self.config.pi_runtime_build
+            if should_build is None:
+                should_build = self.config.pi_source_build
             build = asyncio.create_task(
-                asyncio.to_thread(
-                    build_source_runtime, self.config.pi_source, target, cache, build=self.config.pi_source_build
-                )
+                asyncio.to_thread(build_source_runtime, source, target, cache, build=should_build)
             )
             self._source_builds[target] = build
         # Cancelling one session's seed must not cancel the build the others wait for.

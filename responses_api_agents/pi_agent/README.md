@@ -354,3 +354,14 @@ It creates a sandbox, runs there, and destroys it on close; the default workdir 
 never triggers a replacement or host execution. With neither access nor a usable
 provider, setup fails. Verifiers that inspect task files must keep using a
 Resources-owned sandbox, since agent-owned sandboxes are gone before verification.
+
+### Shared prebuild interface
+
+Set `pi_release_upload: true` with an exact `pi_version` to prebuild an npm release on the host and upload it to each sandbox. The source and release modes share `pi_runtime_cache_dir` and `pi_runtime_build`; set the latter to `false` on evaluation nodes to read only prebuilt runtimes. Existing `pi_source_cache_dir` and `pi_source_build` remain supported as fallbacks.
+
+```bash
+python -m responses_api_agents.pi_agent.source_runtime --release 1.3.0 \
+  --target linux-x64 --target linux-x64-musl --cache-dir /shared/pi-runtimes
+```
+
+`--repository` and `--commit` select a Git source instead of `--release`. Both support `--validate-only`.
