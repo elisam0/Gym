@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from responses_api_agents.pi_agent.source_runtime import (
     MANIFEST,
     SOURCE_RECORD,
     TARGET_PROBE,
+    PiPackage,
     PiSource,
     SourceRuntime,
     build_source_runtime,
@@ -249,14 +251,15 @@ def fake_build(calls: list):
     """Stand in for the npm build: lay out a runtime as the real one does."""
 
     def build(source, targets, cache_dir, work):
-        calls.append((source.commit, list(targets)))
+        # The commit or the version: what the spec builds.
+        calls.append((source.key_parts()[-1], list(targets)))
         for target in targets:
             runtime = work / f"runtime-{target}"
             (runtime / "node" / "bin").mkdir(parents=True)
             (runtime / "node" / "bin" / "node").write_text(f"node for {target}")
             (runtime / CLI).parent.mkdir(parents=True)
             (runtime / CLI).write_text("cli")
-            (runtime / SOURCE_RECORD).write_text(json.dumps({"commit": source.commit, "target": target}))
+            (runtime / SOURCE_RECORD).write_text(json.dumps({**source.identity(), "target": target}))
         return dict.fromkeys(targets, "1.3.0")
 
     return build
@@ -270,7 +273,7 @@ def test_build_is_archived_with_its_source_record_and_reused(tmp_path):
         build_source_runtime(SOURCE, "linux-x64-musl", tmp_path)
     assert calls == [(COMMIT, [TARGET]), (COMMIT, ["linux-x64-musl"])]
     assert again == built
-    assert (built.commit, built.target, built.package_version) == (COMMIT, TARGET, "1.3.0")
+    assert (built.identity, built.target, built.package_version) == (SOURCE.identity(), TARGET, "1.3.0")
     with tarfile.open(built.archive) as archive:
         names = set(archive.getnames())
         record = json.loads(archive.extractfile(SOURCE_RECORD).read())
@@ -328,7 +331,11 @@ def test_a_damaged_or_foreign_build_is_not_used(tmp_path):
         built = build_source_runtime(SOURCE, TARGET, tmp_path)
     manifest = built.archive.with_name(MANIFEST)
     record = json.loads(manifest.read_text())
-    for change in ({"node_version": "20.0.0"}, {"commit": "0" * 40}, {"layout": "older"}):
+    for change in (
+        {"node_version": "20.0.0"},
+        {"identity": {"repository": REPOSITORY, "commit": "0" * 40}},
+        {"layout": "older"},
+    ):
         manifest.write_text(json.dumps(record | change))
         assert source_runtime.find_source_runtime(SOURCE, TARGET, tmp_path) is None, change
     manifest.write_text(json.dumps(record))
@@ -449,14 +456,23 @@ def built(tmp_path) -> SourceRuntime:
     archive = tmp_path / ARCHIVE
     archive.write_bytes(b"runtime archive")
     return SourceRuntime(
-        key="k" * 24, archive=archive, repository=REPOSITORY, commit=COMMIT, target=TARGET, package_version="1.3.0"
+        key="k" * 24,
+        archive=archive,
+        identity=SOURCE.identity(),
+        description=SOURCE.describe(),
+        target=TARGET,
+        package_version="1.3.0",
     )
 
 
-def source_sandbox(agent, sandbox, built, *, target=TARGET, present=False, reported="1.3.0", commit=COMMIT):
+def source_sandbox(
+    agent, sandbox, built, *, target=TARGET, present=False, reported="1.3.0", commit=COMMIT, release=False
+):
     """Answer the source runtime's probe, presence test and check as a sandbox with that runtime would."""
     agent.config.pi_version = None
-    agent.config.pi_source = SOURCE
+    agent.config.pi_source = None if release else SOURCE
+    agent.config.pi_version = "1.3.0" if release else None
+    agent.config.pi_release_upload = release
     execute = sandbox.exec.side_effect
     runtime = f"/tmp/nemo-gym-pi-source-{built.key}"
 
@@ -466,7 +482,7 @@ def source_sandbox(agent, sandbox, built, *, target=TARGET, present=False, repor
         if f"test -f {runtime}/{SOURCE_RECORD}" in command:
             return SimpleNamespace(return_code=0 if present else 1, error_type=None, stdout="", stderr="")
         if "--version" in command:
-            record = json.dumps({"commit": commit})
+            record = json.dumps(built.identity if release else {"repository": REPOSITORY, "commit": commit})
             return SimpleNamespace(return_code=0, error_type=None, stdout=f"{reported}\n{record}\n", stderr="")
         return await execute(command, **kwargs)
 
@@ -518,7 +534,10 @@ async def test_runtime_already_in_the_sandbox_is_not_uploaded_again(setup, built
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"commit": "0" * 40}, f"does not run Pi built from {REPOSITORY} at {COMMIT}"),
+        (
+            {"commit": "0" * 40},
+            f"does not run Pi built from {REPOSITORY} at {COMMIT}",
+        ),
         ({"reported": "1.2.0"}, "does not run Pi built from"),
         ({"target": "linux-x64-musl"}, "a musl image must provide libstdc\\+\\+"),
         ({"target": ""}, "cannot run a pi_source build in this sandbox"),
@@ -541,7 +560,7 @@ async def test_sessions_share_one_build_and_retry_a_failed_one(setup, tmp_path):
     agent, _ = setup
     agent.config.pi_version = None
     agent.config.pi_source = SOURCE
-    agent.config.pi_source_cache_dir = str(tmp_path)
+    agent.config.pi_runtime_cache_dir = str(tmp_path)
     release = threading.Event()
     calls = []
 
@@ -565,8 +584,8 @@ async def test_sessions_share_one_build_and_retry_a_failed_one(setup, tmp_path):
 async def test_a_missing_prebuild_refuses_the_session_when_building_is_off(setup, tmp_path):
     agent, sandbox = setup
     runtime, _ = source_sandbox(agent, sandbox, SimpleNamespace(key="k" * 24))
-    agent.config.pi_source_cache_dir = str(tmp_path)
-    agent.config.pi_source_build = False
+    agent.config.pi_runtime_cache_dir = str(tmp_path)
+    agent.config.pi_runtime_build = False
     with patch.object(source_runtime, "_build", side_effect=AssertionError("the session must not build")):
         with pytest.raises(AgentSeedRejectedError, match="No prebuilt Pi runtime") as refused:
             await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
@@ -579,8 +598,8 @@ async def test_a_prebuilt_runtime_is_used_when_building_is_off(setup, tmp_path):
     with patch.object(source_runtime, "_build", side_effect=fake_build([])):
         built = build_source_runtime(SOURCE, TARGET, tmp_path)
     runtime, _ = source_sandbox(agent, sandbox, built)
-    agent.config.pi_source_cache_dir = str(tmp_path)
-    agent.config.pi_source_build = False
+    agent.config.pi_runtime_cache_dir = str(tmp_path)
+    agent.config.pi_runtime_build = False
     with patch.object(source_runtime, "_build", side_effect=AssertionError("the session must not build")):
         await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
     assert agent._session_records["pi-session"].state.runtime == runtime
@@ -852,3 +871,125 @@ async def test_source_upload_limits_concurrent_parts(setup, built):
             finally:
                 release.set()
     assert peak == 4
+
+
+@pytest.mark.parametrize(
+    "field,value", [("cache_dir", "/shared/pi"), ("build", False)], ids=["cache-directory", "build-disabled"]
+)
+def test_source_cache_aliases_warn_and_preserve_values(field, value):
+    with pytest.warns(DeprecationWarning, match=f"pi_source_{field} is deprecated"):
+        parsed = config(**{f"pi_source_{field}": value})
+    assert getattr(parsed, f"pi_runtime_{field}") == value
+
+
+def test_source_and_release_upload_are_exclusive():
+    with pytest.raises(ValidationError, match="pi_release_upload"):
+        config(pi_release_upload=True)
+
+
+def test_release_cli_prebuild_and_read_only_cache(tmp_path, capsys):
+    spec = PiPackage(version="1.3.0")
+    args = ["--release", spec.version, "--target", TARGET, "--cache-dir", str(tmp_path)]
+    assert source_runtime.main([*args, "--validate-only"]) == 1
+    assert capsys.readouterr().out.splitlines() == [f"{TARGET} {runtime_key(spec, TARGET)} missing"]
+    calls = []
+    with patch.object(source_runtime, "_build", side_effect=fake_build(calls)):
+        assert source_runtime.main(args) == 0
+    assert calls == [("1.3.0", [TARGET])]
+    assert capsys.readouterr().out.splitlines() == [f"{TARGET} {runtime_key(spec, TARGET)} ok"]
+    with patch.object(source_runtime, "_build", side_effect=AssertionError("must use prebuild")):
+        built = build_source_runtime(spec, TARGET, tmp_path, build=False)
+        assert source_runtime.main([*args, "--validate-only"]) == 0
+    assert built.identity == spec.identity()
+    manifest = json.loads(built.archive.with_name(MANIFEST).read_text())
+    assert manifest["layout"] == "pi-host-runtime-v2"
+    assert manifest["identity"] == spec.identity()
+    with tarfile.open(built.archive) as archive:
+        assert json.loads(archive.extractfile(SOURCE_RECORD).read())["version"] == "1.3.0"
+
+
+async def test_release_read_only_cache_is_used(setup, tmp_path):
+    agent, _ = setup
+    spec = PiPackage(version="1.3.0")
+    agent.config.pi_source = None
+    agent.config.pi_version = spec.version
+    agent.config.pi_release_upload = True
+    agent.config.pi_runtime_cache_dir = str(tmp_path)
+    agent.config.pi_runtime_build = False
+    with patch.object(source_runtime, "_build", side_effect=fake_build([])):
+        expected = build_source_runtime(spec, TARGET, tmp_path)
+    with patch.object(source_runtime, "_build", side_effect=AssertionError("must use prebuild")):
+        assert await agent._source_runtime(TARGET) == expected
+
+
+def test_a_release_spec_installs_the_npm_package_and_checks_its_version(tmp_path):
+    release = source_runtime.PiPackage(version="0.80.2")
+    dependencies = release.dependencies(tmp_path, toolchain=None)
+    assert dependencies.dependencies == {source_runtime.CLI_PACKAGE: "0.80.2"}
+    assert not dependencies.local_packages
+    assert release.identity() == {"package": source_runtime.CLI_PACKAGE, "version": "0.80.2"}
+    release.accept_version("0.80.2")
+    with pytest.raises(RuntimeError, match="reports version '0.80.3'"):
+        release.accept_version("0.80.3")
+    # A release and a commit never share a cache entry, nor two releases.
+    keys = {
+        runtime_key(release, TARGET),
+        runtime_key(SOURCE, TARGET),
+        runtime_key(source_runtime.PiPackage(version="0.80.3"), TARGET),
+    }
+    assert len(keys) == 3
+    for version in ("latest", "0.80", "v0.80.2"):
+        with pytest.raises(ValidationError):
+            source_runtime.PiPackage(version=version)
+
+
+def test_a_release_is_built_archived_and_reused_like_a_commit(tmp_path):
+    release = source_runtime.PiPackage(version="0.80.2")
+    calls = []
+    with patch.object(source_runtime, "_build", side_effect=fake_build(calls)):
+        built = build_source_runtime(release, TARGET, tmp_path)
+        assert build_source_runtime(release, TARGET, tmp_path, build=False) == built
+    assert calls == [("0.80.2", [TARGET])]
+    with tarfile.open(built.archive) as archive:
+        assert json.loads(archive.extractfile(SOURCE_RECORD).read())["version"] == "0.80.2"
+    assert built.description == f"{source_runtime.CLI_PACKAGE}@0.80.2"
+
+
+def test_cli_takes_a_release_or_a_commit(tmp_path, capsys):
+    common = ["--target", TARGET, "--cache-dir", str(tmp_path), "--validate-only"]
+    assert source_runtime.main(["--release", "0.80.2", *common]) == 1
+    release_key = runtime_key(source_runtime.PiPackage(version="0.80.2"), TARGET)
+    assert capsys.readouterr().out.splitlines() == [f"{TARGET} {release_key} missing"]
+    for arguments in (["--release", "0.80.2", "--repository", REPOSITORY], ["--commit", COMMIT], []):
+        with pytest.raises(SystemExit):
+            source_runtime.main([*arguments, *common])
+    with pytest.raises(SystemExit):
+        source_runtime.main(["--release", "latest", *common])
+
+
+def test_release_session_uploads_prebuilt_runtime(setup, built):
+    spec = PiPackage(version="1.3.0")
+    built = replace(built, identity=spec.identity(), description=spec.describe())
+    agent, sandbox = setup
+    runtime, building = source_sandbox(agent, sandbox, built, release=True)
+    with building, TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        state = agent._session_records[created.json()["agent_session_id"]].state
+        assert state.runtime == runtime
+        assert any("/pi-runtime.tar.gz." in path for path in sandbox.files)
+        assert not any(path.endswith("/install_pi_runtime.sh") for path in sandbox.files)
+        result = client.post("/ng-rollout/pi-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert result.status_code == 200, result.text
+        assert result.json()["metadata"]["pi_version"] == spec.version
+        assert "pi_source_commit" not in result.json()["metadata"]
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+
+
+@pytest.mark.parametrize(
+    "version", [None, "latest", "v1.3.0"], ids=["missing-version", "floating-version", "tag-version"]
+)
+def test_release_upload_requires_an_exact_version(version):
+    with pytest.raises(ValidationError):
+        config(pi_source=None, pi_version=version, pi_release_upload=True)

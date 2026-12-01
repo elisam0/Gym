@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import warnings
 from asyncio import Semaphore
 from collections.abc import Mapping
 from pathlib import Path
@@ -30,7 +31,7 @@ from typing import Any, ClassVar, Literal, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym.agent_outcome import AgentOutcome
 from nemo_gym.agent_utils.sandbox_session import HARNESS_RUNNER_FILE, HARNESS_RUNNER_SCRIPT, SandboxSession
@@ -90,6 +91,7 @@ from responses_api_agents.pi_agent.source_runtime import (
     TARGET_PROBE,
     TARGETS,
     MissingSourceRuntime,
+    PiPackage,
     PiSource,
     SourceRuntime,
     build_source_runtime,
@@ -667,18 +669,21 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "only; the response metadata records the repository and commit."
         ),
     )
-    pi_source_cache_dir: str | None = Field(
+    pi_runtime_cache_dir: str | None = Field(
+        validation_alias=AliasChoices("pi_runtime_cache_dir", "pi_source_cache_dir"),
         default=None,
-        description=f"Where the host keeps runtimes built for `pi_source` (default `{DEFAULT_CACHE_DIR.name}` here).",
+        description=f"Where the host keeps prebuilt source and release runtimes (default `{DEFAULT_CACHE_DIR.name}` here).",
     )
-    pi_source_build: bool = Field(
+    pi_runtime_build: bool = Field(
+        validation_alias=AliasChoices("pi_runtime_build", "pi_source_build"),
         default=True,
         description=(
-            "Build a `pi_source` runtime the cache lacks on the first session that needs it. False reads only "
-            "runtimes prebuilt into `pi_source_cache_dir` (`python -m responses_api_agents.pi_agent.source_runtime`), "
+            "Build a source or release runtime the cache lacks on the first session that needs it. False reads only "
+            "runtimes prebuilt into `pi_runtime_cache_dir` (`python -m responses_api_agents.pi_agent.source_runtime`), "
             "and a missing one refuses the session with HTTP 422."
         ),
     )
+    pi_release_upload: bool = False
     mcp_servers: dict[str, PiMCPServerConfig] = Field(default_factory=dict)
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
@@ -705,11 +710,28 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     )
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_source_cache_aliases(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            for field in ("cache_dir", "build"):
+                if f"pi_source_{field}" in value:
+                    warnings.warn(
+                        f"pi_source_{field} is deprecated; use pi_runtime_{field}",
+                        DeprecationWarning,
+                        stacklevel=2,
+                    )
+        return value
+
     @model_validator(mode="after")
     def _one_pi_runtime(self) -> "PiAgentConfig":
         # A run must report the Pi it ran: a commit and a release version cannot both describe it.
         if self.pi_source is not None and self.pi_version is not None:
             raise ValueError("pi_source builds Pi from a commit; set pi_version to null")
+        if self.pi_source is not None and self.pi_release_upload:
+            raise ValueError("pi_source and pi_release_upload both supply the runtime; set only one")
+        if self.pi_release_upload:
+            PiPackage(version=self.pi_version)
         return self
 
     @property
@@ -835,7 +857,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Pi session (exit {prepared.return_code}, "
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
-            if self.config.pi_source is not None:
+            if self.config.pi_source is not None or self.config.pi_release_upload:
                 state.runtime = await self._install_source_runtime(sandbox, directory, workdir)
             else:
                 # Install only the agent runtime in the existing task sandbox.
@@ -867,22 +889,21 @@ class PiAgent(SimpleResponsesAPIAgent):
         return state
 
     async def _source_runtime(self, target: str) -> SourceRuntime:
-        """The runtime built from `pi_source` for `target`: built once, then shared by every session."""
+        """The source or release runtime for `target`, shared by every session."""
         build = self._source_builds.get(target)
         if build is None or (build.done() and (build.cancelled() or build.exception() is not None)):
             # A failed build (say, an unreachable repository) is attempted again by the next session.
-            cache = Path(self.config.pi_source_cache_dir) if self.config.pi_source_cache_dir else DEFAULT_CACHE_DIR
+            cache = Path(self.config.pi_runtime_cache_dir) if self.config.pi_runtime_cache_dir else DEFAULT_CACHE_DIR
+            spec = self.config.pi_source or PiPackage(version=self.config.pi_version)
             build = asyncio.create_task(
-                asyncio.to_thread(
-                    build_source_runtime, self.config.pi_source, target, cache, build=self.config.pi_source_build
-                )
+                asyncio.to_thread(build_source_runtime, spec, target, cache, build=self.config.pi_runtime_build)
             )
             self._source_builds[target] = build
         # Cancelling one session's seed must not cancel the build the others wait for.
         return await asyncio.shield(build)
 
     async def _install_source_runtime(self, sandbox: AsyncSandbox, directory: str, workdir: str) -> str:
-        """Upload the runtime built from `pi_source` into the sandbox, check it, and return its directory."""
+        """Upload the prebuilt runtime into the sandbox, check it, and return its directory."""
         timeout = self.config.sandbox_install_timeout_seconds
 
         async def run(command: str, what: str, *, cwd: str) -> SandboxExecResult:
@@ -950,16 +971,16 @@ class PiAgent(SimpleResponsesAPIAgent):
         reported, _, recorded = (checked.stdout or "").strip().partition("\n")
         try:
             payload = json.loads(recorded)
-            commit = payload.get("commit") if isinstance(payload, dict) else None
+            identified = isinstance(payload, dict) and all(payload.get(k) == v for k, v in built.identity.items())
         except ValueError:
-            commit = None
-        if checked.return_code != 0 or reported.strip() != built.package_version or commit != built.commit:
+            identified = False
+        if checked.return_code != 0 or reported.strip() != built.package_version or not identified:
             # Node that cannot start in this image (say, an Alpine without the C++ library it needs) fails every time.
             details = "\n".join(part for part in (checked.stderr, checked.stdout) if part)
             # The runtime carries no C++ library: unlike install_pi_runtime.sh it cannot install one offline.
             hint = " (a musl image must provide libstdc++ for Pi's Node)" if target.endswith("-musl") else ""
             raise AgentSeedRejectedError(
-                f"Pi runtime in {runtime} does not run Pi built from {redact(built.repository)} at {built.commit}"
+                f"Pi runtime in {runtime} does not run Pi built from {built.description}"
                 f"{hint} (exit {checked.return_code}): {details[-16000:]}"
             )
         return runtime
