@@ -28,7 +28,7 @@ from nemo_gym.server_runtime import (
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
 )
-from nemo_gym.task_materialization import materialize_task
+from nemo_gym.task_materialization import TASK_ID_FIELDS, materialize_task
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY, NG_VERIFIER_INVOCATIONS_KEY
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -63,7 +63,12 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
             else self._episode_request_from_row(row)
         )
         response = await self.run_request(request)
-        return self._legacy_result(response)
+        result = self._legacy_result(response)
+        if response.failure is not None:
+            # A failure result carries no task fields. Name the task as a success result does,
+            # so a collector that keys a row by its task id can tell which task failed.
+            result.update({key: row[key] for key in TASK_ID_FIELDS if row.get(key) is not None})
+        return result
 
     def _episode_request_from_row(self, row: dict[str, Any]) -> SingleAgentTurnRequest:
         task_source = row.get(TASK_SOURCE_KEY_NAME, self.resources_server_name)

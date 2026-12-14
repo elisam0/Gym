@@ -596,3 +596,49 @@ async def test_legacy_rows_take_part_in_checkpoints() -> None:
     assert prepared.json()["phase"] == "prepared"
     assert record.boundary["next"] == "invoke_agent"
     assert result.json()["reward"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("identity", "expected"),
+    [
+        pytest.param({"instance_id": "inst-1"}, {"instance_id": "inst-1"}, id="instance_id_row"),
+        pytest.param({"problem_id": "problem-1"}, {"problem_id": "problem-1"}, id="problem_id_row"),
+        pytest.param(
+            {"task_id": "task-1", "instance_id": "inst-1"},
+            {"task_id": "task-1", "instance_id": "inst-1"},
+            id="every_identity_field_is_kept",
+        ),
+        pytest.param({}, {}, id="row_without_identity_field"),
+    ],
+)
+async def test_failure_result_names_the_task_like_a_success_result(
+    monkeypatch: pytest.MonkeyPatch, identity: dict, expected: dict
+) -> None:
+    from nemo_gym.server_runtime import SingleAgentTurnFailure, SingleAgentTurnResponse
+    from nemo_gym.task_materialization import TASK_ID_FIELDS
+
+    environment, client = _environment_server()
+    adapter = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)
+
+    async def failed_episode(
+        self: SingleAgentTurnEnvironmentServer, request: SingleAgentTurnRequest
+    ) -> SingleAgentTurnResponse:
+        return SingleAgentTurnResponse(
+            episode_id=request.episode_id,
+            task_id=request.task.task_id,
+            failure=SingleAgentTurnFailure(failure_reason="boom", stage="verification", terminal=False),
+        )
+
+    monkeypatch.setattr(SingleAgentTurnEnvironmentServer, "run_request", failed_episode)
+    row = {
+        "_ng_task_index": 3,
+        "_ng_rollout_index": 2,
+        "_ng_attempt_index": 0,
+        "responses_create_params": {"input": "task"},
+        **identity,
+    }
+
+    result = await adapter.run_legacy(row)
+
+    assert result["_ng_failure_message"] == "boom"
+    assert {key: result[key] for key in TASK_ID_FIELDS if key in result} == expected
